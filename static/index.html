@@ -277,6 +277,8 @@ const btnDownload = document.getElementById('btnDownload');
 
 // 存储摘要文本，供下载使用
 let lastSummaryText = '';
+// 存储多轮摘要历史
+let summaryHistory = [];
 
 // ═══════════════════════════════════════════════
 //  WebSocket
@@ -479,6 +481,12 @@ function showSummary(content) {
   summaryContent.textContent = content || '(摘要为空)';
   summaryStatus.textContent = '✅ 完成';
   lastSummaryText = content || '';
+  // 追加到历史
+  if (content) {
+    const now = new Date();
+    const t = `${String(now.getHours()).padStart(2,'0')}:${String(now.getMinutes()).padStart(2,'0')}`;
+    summaryHistory.push(`[${t}] ${content}`);
+  }
 }
 
 function showError(msg) {
@@ -495,15 +503,13 @@ function showError(msg) {
 btn.addEventListener('click', () => {
   if (!connected) { hint.textContent = '正在连接…'; connect(); return; }
   if (recording) { stopMic(); return; }
-  // 清空上次内容
-  ta.value = '';
-  ta.classList.remove('trans-active', 'receiving');
-  tChars.textContent = '0 字';
-  summaryPlaceholder.style.display = 'block';
-  summaryContent.style.display = 'none';
-  summaryContent.textContent = '';
+  // 不清空已有内容，追加分隔线后继续
+  if (ta.value) {
+    ta.value += '\n\n---\n';
+  }
+  ta.classList.add('trans-active');
+  tChars.textContent = ta.value ? `${ta.value.length} 字（继续）` : '0 字';
   summaryStatus.textContent = '待生成';
-  lastSummaryText = '';
   btnDownload.style.display = 'none';
   startMic();
 });
@@ -519,6 +525,12 @@ btnDownload.addEventListener('click', () => {
   const ts = `${dateStr}_${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
 
   const transcriptText = ta.value || '(无转写内容)';
+
+  // 所有摘要
+  let summarySection = lastSummaryText || '(无摘要)';
+  if (summaryHistory.length > 1) {
+    summarySection = summaryHistory.map((s, i) => `### 第 ${i+1} 段摘要\n\n${s}`).join('\n\n---\n\n');
+  }
 
   const md = `# 🎙️ 语音转写记录
 
@@ -536,7 +548,7 @@ ${transcriptText}
 
 ## 📌 LLM 摘要
 
-${lastSummaryText || '(无摘要)'}
+${summarySection}
 
 ---
 
