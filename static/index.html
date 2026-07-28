@@ -80,6 +80,8 @@
     border-radius: var(--radius);
     display: flex;
     flex-direction: column;
+    min-height: 160px;
+    max-height: calc(100vh - 180px);
   }
   .panel-head {
     padding: 10px 14px;
@@ -116,17 +118,16 @@
   }
 
   .summary-scroll {
-    flex: 1; overflow-y: auto; display: flex; flex-direction: column;
-    min-height: 0; /* 让 flex 子项正确收缩滚动 */
+    flex: 1; overflow-y: auto;
+    min-height: 0;
+    padding: 14px;
   }
   .summary-content {
-    padding: 14px;
     white-space: pre-wrap; line-height: 1.7; font-size: 14px;
-    flex: 1;
   }
   .summary-empty {
-    padding: 40px 20px; text-align: center;
-    color: var(--text2); font-size: 13px;
+    text-align: center; color: var(--text2); font-size: 13px;
+    padding: 40px 20px;
   }
   .summary-empty small { color: var(--surface2); }
 
@@ -476,16 +477,28 @@ function appendText(text) {
 }
 
 function showSummary(content) {
-  summaryPlaceholder.style.display = 'none';
-  summaryContent.style.display = 'block';
-  summaryContent.textContent = content || '(摘要为空)';
-  summaryStatus.textContent = '✅ 完成';
   lastSummaryText = content || '';
   // 追加到历史
   if (content) {
     const now = new Date();
     const t = `${String(now.getHours()).padStart(2,'0')}:${String(now.getMinutes()).padStart(2,'0')}`;
-    summaryHistory.push(`[${t}] ${content}`);
+    summaryHistory.push({ time: t, text: content });
+  }
+
+  // 在面板中展示全部累积摘要
+  summaryPlaceholder.style.display = 'none';
+  summaryContent.style.display = 'block';
+
+  if (summaryHistory.length === 1) {
+    summaryContent.textContent = summaryHistory[0].text;
+    summaryStatus.textContent = '✅ 完成';
+  } else {
+    // 多段摘要，每段标注序号和时间
+    const parts = summaryHistory.map((s, i) =>
+      `━━━ 第 ${i+1} 段（${s.time}）━━━\n\n${s.text}`
+    ).join('\n\n');
+    summaryContent.textContent = parts;
+    summaryStatus.textContent = `✅ 共 ${summaryHistory.length} 段`;
   }
 }
 
@@ -526,10 +539,14 @@ btnDownload.addEventListener('click', () => {
 
   const transcriptText = ta.value || '(无转写内容)';
 
-  // 所有摘要
+  // 全部摘要（与面板展示一致）
   let summarySection = lastSummaryText || '(无摘要)';
   if (summaryHistory.length > 1) {
-    summarySection = summaryHistory.map((s, i) => `### 第 ${i+1} 段摘要\n\n${s}`).join('\n\n---\n\n');
+    summarySection = summaryHistory.map((s, i) =>
+      `### 第 ${i+1} 段（${s.time}）\n\n${s.text}`
+    ).join('\n\n---\n\n');
+  } else if (summaryHistory.length === 1) {
+    summarySection = summaryHistory[0].text;
   }
 
   const md = `# 🎙️ 语音转写记录
