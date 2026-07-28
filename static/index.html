@@ -1,0 +1,566 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>实时语音转写 + LLM 摘要</title>
+<style>
+  :root {
+    --bg: #0f172a;
+    --surface: #1e293b;
+    --surface2: #334155;
+    --text: #f1f5f9;
+    --text2: #94a3b8;
+    --accent: #3b82f6;
+    --green: #22c55e;
+    --orange: #f59e0b;
+    --red: #ef4444;
+    --radius: 12px;
+  }
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .header {
+    padding: 16px 24px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--surface2);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+  .header h1 { font-size: 18px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+  .header h1 span { color: var(--accent); }
+
+  .status-bar {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    font-size: 13px;
+    color: var(--text2);
+  }
+  .dot {
+    width: 10px; height: 10px; border-radius: 50%;
+    background: var(--red); transition: background 0.3s;
+    flex-shrink: 0;
+  }
+  .dot.ok { background: var(--green); }
+  .dot.warn { background: var(--orange); animation: pulse 1s infinite; }
+
+  @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:0.4} }
+
+  .vu {
+    width: 100px; height: 4px;
+    background: var(--surface2); border-radius: 2px; overflow: hidden;
+  }
+  .vu-fill { height: 100%; width: 0%; background: var(--green); border-radius: 2px; transition: width 0.08s; }
+
+  .main {
+    flex: 1;
+    display: grid;
+    grid-template-columns: 1fr 340px;
+    gap: 12px;
+    padding: 12px 24px;
+    max-width: 1400px;
+    margin: 0 auto;
+    width: 100%;
+  }
+  @media (max-width: 700px) { .main { grid-template-columns: 1fr; } }
+
+  .panel {
+    background: var(--surface);
+    border-radius: var(--radius);
+    display: flex;
+    flex-direction: column;
+  }
+  .panel-head {
+    padding: 10px 14px;
+    font-size: 13px;
+    color: var(--text2);
+    border-bottom: 1px solid var(--surface2);
+    display: flex; justify-content: space-between;
+  }
+  .panel-body { flex: 1; padding: 0; overflow: hidden; display: flex; flex-direction: column; }
+  .panel-body textarea {
+    width: 100%; height: 100%; min-height: 220px;
+    background: var(--bg); color: var(--text);
+    border: none; padding: 14px;
+    font-size: 15px; line-height: 1.7;
+    resize: none; outline: none;
+    font-family: inherit;
+    overflow-y: auto;
+  }
+  .panel-body textarea::placeholder { color: var(--surface2); }
+  /* 有内容时的左边框指示 */
+  .panel-body textarea:not(:placeholder-shown) {
+    border-left: 3px solid var(--accent);
+    padding-left: 11px;
+  }
+
+  .trans-active {
+    border-left: 3px solid var(--accent) !important;
+    padding-left: 11px !important;
+    transition: border-color 0.3s;
+  }
+  .trans-active.receiving {
+    border-left-color: var(--green);
+    box-shadow: inset 3px 0 6px -4px rgba(34,197,94,0.3);
+  }
+
+  .summary-scroll {
+    flex: 1; overflow-y: auto; display: flex; flex-direction: column;
+    min-height: 0; /* 让 flex 子项正确收缩滚动 */
+  }
+  .summary-content {
+    padding: 14px;
+    white-space: pre-wrap; line-height: 1.7; font-size: 14px;
+    flex: 1;
+  }
+  .summary-empty {
+    padding: 40px 20px; text-align: center;
+    color: var(--text2); font-size: 13px;
+  }
+  .summary-empty small { color: var(--surface2); }
+
+  .footer {
+    padding: 12px 24px;
+    display: flex; align-items: center; justify-content: space-between;
+    border-top: 1px solid var(--surface);
+    flex-wrap: wrap; gap: 12px;
+  }
+  .btn {
+    width: 56px; height: 56px; border-radius: 50%;
+    border: 3px solid var(--accent);
+    background: var(--surface);
+    color: var(--accent);
+    font-size: 24px;
+    cursor: pointer; transition: all 0.3s;
+    display: flex; align-items: center; justify-content: center;
+    flex-shrink: 0;
+  }
+  .btn:hover { background: var(--accent); color: #fff; }
+  .btn.rec { border-color: var(--red); color: var(--red); }
+  .btn.rec:hover { background: var(--red); color: #fff; }
+  .btn.loading {
+    border-color: var(--orange); color: var(--orange);
+    animation: pulse 1s infinite; pointer-events: none;
+  }
+  .btn:disabled { opacity: 0.5; pointer-events: none; }
+
+  .hint { font-size: 13px; color: var(--text2); }
+  .links { font-size: 12px; color: var(--text2); }
+  .links a { color: var(--accent); text-decoration: none; }
+  .links a:hover { text-decoration: underline; }
+
+  .error-msg {
+    background: rgba(239,68,68,0.15); border: 1px solid rgba(239,68,68,0.3);
+    color: #fca5a5; padding: 10px 14px; border-radius: 8px; margin: 8px 0; font-size: 13px;
+  }
+  .dl-btn {
+    background: var(--accent); color: #fff; border: none;
+    padding: 6px 16px; border-radius: 6px; font-size: 13px;
+    cursor: pointer; transition: background 0.2s;
+    display: inline-flex; align-items: center; gap: 4px;
+  }
+  .dl-btn:hover { background: #2563eb; }
+  .dl-btn:active { transform: scale(0.97); }
+
+  /* 自定义滚动条 */
+  .panel-body textarea::-webkit-scrollbar,
+  .summary-scroll::-webkit-scrollbar {
+    width: 5px;
+  }
+  .panel-body textarea::-webkit-scrollbar-track,
+  .summary-scroll::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  .panel-body textarea::-webkit-scrollbar-thumb,
+  .summary-scroll::-webkit-scrollbar-thumb {
+    background: var(--surface2);
+    border-radius: 3px;
+  }
+  .panel-body textarea::-webkit-scrollbar-thumb:hover,
+  .summary-scroll::-webkit-scrollbar-thumb:hover {
+    background: var(--text2);
+  }
+</style>
+</head>
+<body>
+
+<div class="header">
+  <h1>🎙️ 实时语音 <span>转写 + 摘要</span></h1>
+  <div class="status-bar">
+    <span class="dot" id="dot"></span>
+    <span id="statusText">未连接</span>
+    <div class="vu"><div class="vu-fill" id="vuFill"></div></div>
+  </div>
+</div>
+
+<div class="main">
+  <div class="panel">
+    <div class="panel-head">
+      <span>📝 实时转写</span>
+      <span id="transChars">0 字</span>
+    </div>
+    <div class="panel-body">
+      <textarea id="transcriptArea"
+        placeholder="点击下方 🎤 按钮开始录音&#10;转写结果将实时显示在这里..."
+        readonly></textarea>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head">
+      <span>📌 LLM 摘要</span>
+      <span id="summaryStatus">待生成</span>
+    </div>
+    <div class="panel-body">
+      <div class="summary-scroll">
+        <div class="summary-empty" id="summaryPlaceholder">
+          停止录音后自动生成全文摘要
+          <br><small>需运行 LLM 服务（Ollama / OpenAI）</small>
+        </div>
+        <div class="summary-content" id="summaryContent" style="display:none;"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+  <div class="footer">
+    <div style="display:flex;align-items:center;gap:14px;">
+      <button class="btn" id="btnRecord" title="开始/停止录音">🎤</button>
+      <span class="hint" id="hintText">点击 🎤 开始</span>
+    </div>
+    <div style="display:flex;align-items:center;gap:10px;">
+      <button id="btnDownload" class="dl-btn" style="display:none;" title="下载 Markdown 文件">
+        📥 下载记录
+      </button>
+      <div class="links">
+        <a href="https://github.com/modelscope/FunASR" target="_blank">FunASR</a> ·
+        <a href="https://ollama.com" target="_blank">Ollama</a>
+      </div>
+    </div>
+  </div>
+
+<script>
+// ═══════════════════════════════════════════════
+//  DOM 引用
+// ═══════════════════════════════════════════════
+const WS_URL = `ws://${location.host}/ws/audio`;
+let ws = null;
+let actx = null;
+let source = null;
+let processor = null;
+let micStream = null;
+let recording = false;
+let connected = false;
+
+const btn = document.getElementById('btnRecord');
+const dot = document.getElementById('dot');
+const sText = document.getElementById('statusText');
+const hint = document.getElementById('hintText');
+const ta = document.getElementById('transcriptArea');
+const tChars = document.getElementById('transChars');
+const vuFill = document.getElementById('vuFill');
+const summaryPlaceholder = document.getElementById('summaryPlaceholder');
+const summaryContent = document.getElementById('summaryContent');
+const summaryStatus = document.getElementById('summaryStatus');
+const btnDownload = document.getElementById('btnDownload');
+
+// 存储摘要文本，供下载使用
+let lastSummaryText = '';
+
+// ═══════════════════════════════════════════════
+//  WebSocket
+// ═══════════════════════════════════════════════
+let reconnectTimer = null;
+
+function connect() {
+  // 清除旧的重连定时器
+  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+  // 关闭旧连接，避免重复
+  if (ws) {
+    try { ws.onopen = null; ws.onclose = null; ws.onmessage = null; ws.onerror = null; ws.close(); } catch (_) {}
+    ws = null;
+  }
+
+  ws = new WebSocket(WS_URL);
+
+  ws.onopen = () => {
+    connected = true;
+    setStatus('ok', '已连接');
+    hint.textContent = '点击 🎤 开始';
+    btn.disabled = false;
+  };
+
+  ws.onclose = () => {
+    connected = false;
+    recording = false;
+    setStatus('disconnected', '未连接');
+    // 如果正在录音中（意外断开），恢复按钮
+    btn.className = 'btn';
+    btn.textContent = '🎤';
+    btn.disabled = false;
+    hint.textContent = '连接断开，点击重连';
+  };
+
+  ws.onerror = () => {
+    // onerror 之后会触发 onclose，不在这里处理
+  };
+
+  ws.onmessage = (ev) => {
+    try {
+      const d = JSON.parse(ev.data);
+      switch (d.type) {
+        case 'status': hint.textContent = d.content; break;
+        case 'transcription': appendText(d.text); break;
+        case 'summary': showSummary(d.content); break;
+        case 'summary_done': afterSummary(); break;
+        case 'error': showError(d.content); break;
+      }
+    } catch (_) {}
+  };
+}
+
+function sendJson(obj) {
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
+}
+
+// ═══════════════════════════════════════════════
+//  音频采集（base64 方式，兼容所有浏览器）
+// ═══════════════════════════════════════════════
+const TARGET_RATE = 16000;
+const SEND_INTERVAL = 2.5; // 秒
+
+async function startMic() {
+  try {
+    micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    actx = new (AudioContext || webkitAudioContext)({ sampleRate: TARGET_RATE });
+
+    // 检查实际采样率
+    const actualRate = actx.sampleRate;
+    if (actualRate !== TARGET_RATE) {
+      console.warn(`浏览器音频采样率 ${actualRate}Hz，目标 ${TARGET_RATE}Hz — 自动适配`);
+    }
+
+    source = actx.createMediaStreamSource(micStream);
+
+    const bufSize = 4096;
+    processor = actx.createScriptProcessor(bufSize, 1, 1);
+
+    let pcmBuf = [];
+    let lastSend = performance.now();
+
+    processor.onaudioprocess = (ev) => {
+      if (!recording) return;
+
+      const input = ev.inputBuffer.getChannelData(0); // Float32
+
+      // 音量
+      let sum = 0;
+      for (let i = 0; i < input.length; i++) sum += Math.abs(input[i]);
+      vuFill.style.width = Math.min(100, sum / input.length * 400) + '%';
+
+      // 转 PCM16
+      const pcm = new Int16Array(input.length);
+      for (let i = 0; i < input.length; i++) {
+        const s = Math.max(-1, Math.min(1, input[i]));
+        pcm[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+      }
+      pcmBuf.push(pcm);
+
+      // 每 SEND_INTERVAL 秒发送一次
+      const elapsed = (performance.now() - lastSend) / 1000;
+      if (elapsed >= SEND_INTERVAL) {
+        const total = pcmBuf.reduce((s, b) => s + b.length, 0);
+        const merged = new Int16Array(total);
+        let off = 0;
+        for (const b of pcmBuf) { merged.set(b, off); off += b.length; }
+        pcmBuf = [];
+
+        // 转为 base64 发送
+        const bytes = new Uint8Array(merged.buffer);
+        let binary = '';
+        for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+        const b64 = btoa(binary);
+
+        sendJson({ action: 'audio', data: b64 });
+        lastSend = performance.now();
+      }
+    };
+
+    source.connect(processor);
+    processor.connect(actx.destination);
+
+    recording = true;
+    setStatus('warn', '🎤 录音中');
+    hint.textContent = '正在聆听…';
+    btn.textContent = '⏹️';
+    btn.className = 'btn rec';
+    btn.disabled = false;
+
+  } catch (err) {
+    showError(`麦克风权限被拒绝: ${err.message}`);
+    stopMic();
+  }
+}
+
+function stopMic() {
+  recording = false;
+  if (processor) { try { processor.disconnect(); } catch(_){} processor = null; }
+  if (source) { try { source.disconnect(); } catch(_){} source = null; }
+  if (actx) { actx.close().catch(()=>{}); actx = null; }
+  if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
+
+  btn.textContent = '⏳';
+  btn.className = 'btn loading';
+  btn.disabled = true;
+  vuFill.style.width = '0%';
+
+  // 显示摘要加载中
+  summaryPlaceholder.style.display = 'none';
+  summaryContent.style.display = 'block';
+  summaryContent.textContent = '⏳ 正在生成摘要…';
+  summaryStatus.textContent = '生成中';
+
+  hint.textContent = '正在生成 LLM 摘要…';
+  sendJson({ action: 'stop' });
+}
+
+function afterSummary() {
+  btn.textContent = '🎤';
+  btn.className = 'btn';
+  btn.disabled = false;
+  hint.textContent = '摘要完成，可再次录音';
+  setStatus('ok', '摘要完成');
+  // 显示下载按钮
+  btnDownload.style.display = 'inline-flex';
+  connected = false;
+}
+
+// ═══════════════════════════════════════════════
+//  UI
+// ═══════════════════════════════════════════════
+function setStatus(state, text) {
+  dot.className = 'dot';
+  if (state === 'ok') dot.classList.add('ok');
+  else if (state === 'warn') dot.classList.add('warn');
+  sText.textContent = text;
+}
+
+function appendText(text) {
+  if (ta.value === '' || ta.value.startsWith('点击下方')) {
+    ta.value = '';
+    ta.classList.add('trans-active');
+  }
+  // 空格分隔，不换行
+  if (ta.value) ta.value += ' ';
+  ta.value += text;
+  ta.scrollTop = ta.scrollHeight;
+  tChars.textContent = `${ta.value.length} 字`;
+
+  // 闪烁绿色左边框表示正在接收
+  ta.classList.add('receiving');
+  clearTimeout(ta._recvTimer);
+  ta._recvTimer = setTimeout(() => ta.classList.remove('receiving'), 800);
+}
+
+function showSummary(content) {
+  summaryPlaceholder.style.display = 'none';
+  summaryContent.style.display = 'block';
+  summaryContent.textContent = content || '(摘要为空)';
+  summaryStatus.textContent = '✅ 完成';
+  lastSummaryText = content || '';
+}
+
+function showError(msg) {
+  const div = document.createElement('div');
+  div.className = 'error-msg';
+  div.textContent = msg;
+  ta.parentNode.insertBefore(div, ta);
+  setTimeout(() => div.remove(), 8000);
+}
+
+// ═══════════════════════════════════════════════
+//  按钮控制
+// ═══════════════════════════════════════════════
+btn.addEventListener('click', () => {
+  if (!connected) { hint.textContent = '正在连接…'; connect(); return; }
+  if (recording) { stopMic(); return; }
+  // 清空上次内容
+  ta.value = '';
+  ta.classList.remove('trans-active', 'receiving');
+  tChars.textContent = '0 字';
+  summaryPlaceholder.style.display = 'block';
+  summaryContent.style.display = 'none';
+  summaryContent.textContent = '';
+  summaryStatus.textContent = '待生成';
+  lastSummaryText = '';
+  btnDownload.style.display = 'none';
+  startMic();
+});
+
+// ═══════════════════════════════════════════════
+//  下载 Markdown 文件
+// ═══════════════════════════════════════════════
+btnDownload.addEventListener('click', () => {
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, '0');
+  const dateStr = `${now.getFullYear()}-${pad(now.getMonth()+1)}-${pad(now.getDate())}`;
+  const timeStr = `${pad(now.getHours())}:${pad(now.getMinutes())}`;
+  const ts = `${dateStr}_${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+
+  const transcriptText = ta.value || '(无转写内容)';
+
+  const md = `# 🎙️ 语音转写记录
+
+**日期**: ${dateStr} ${timeStr}
+
+---
+
+## 📝 转写内容
+
+\`\`\`text
+${transcriptText}
+\`\`\`
+
+---
+
+## 📌 LLM 摘要
+
+${lastSummaryText || '(无摘要)'}
+
+---
+
+*由 FunASR + LLM 自动生成*
+`;
+
+  const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `语音转写_${ts}.md`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+
+  hint.textContent = '✅ 文件已下载';
+  setTimeout(() => { hint.textContent = '摘要完成，可再次录音'; }, 2000);
+});
+
+// ═══════════════════════════════════════════════
+//  启动
+// ═══════════════════════════════════════════════
+connect();
+</script>
+</body>
+</html>
