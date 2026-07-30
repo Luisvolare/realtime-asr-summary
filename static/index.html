@@ -325,7 +325,7 @@ function connect() {
       switch (d.type) {
         case 'status': hint.textContent = d.content; break;
         case 'transcription': appendText(d.text); break;
-        case 'transcription_corrected': correctText(d.raw, d.text); break;
+        case 'transcription_corrected': correctText(d.raws, d.text); break;
         case 'summary': showSummary(d.content); break;
         case 'summary_done': afterSummary(); break;
         case 'error': showError(d.content); break;
@@ -477,12 +477,19 @@ function appendText(text) {
   ta._recvTimer = setTimeout(() => ta.classList.remove('receiving'), 800);
 }
 
-function correctText(rawText, correctedText) {
-  // 找到最后一段原文，替换为加标点后的文本
-  const pos = ta.value.lastIndexOf(rawText);
-  if (pos !== -1) {
-    const before = ta.value.substring(0, pos);
-    const after = ta.value.substring(pos + rawText.length);
+function correctText(rawTexts, correctedText) {
+  // rawTexts: array of raw texts in order
+  if (!rawTexts || rawTexts.length === 0) return;
+
+  // 找到第一批原文在 textarea 中的起止位置
+  const firstRaw = rawTexts[0];
+  const lastRaw = rawTexts[rawTexts.length - 1];
+  const firstPos = ta.value.indexOf(firstRaw);
+  const lastPos = ta.value.lastIndexOf(lastRaw);
+
+  if (firstPos !== -1 && lastPos !== -1 && lastPos >= firstPos) {
+    const before = ta.value.substring(0, firstPos);
+    const after = ta.value.substring(lastPos + lastRaw.length);
     ta.value = before + correctedText + after;
     ta.scrollTop = ta.scrollHeight;
     tChars.textContent = `${ta.value.length} 字`;

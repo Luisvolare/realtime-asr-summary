@@ -1,6 +1,6 @@
 """
-Web 服务器 — 浏览器实时语音转写
-===============================
+Web 服务器 — 浏览器实时语音转写 + LLM 摘要
+===========================================
 直接加载 paraformer-zh-streaming 模型实现真正流式转写，
 浏览器音频逐块送入模型，实时输出中间结果。
 """
@@ -14,12 +14,17 @@ from pathlib import Path
 
 import numpy as np
 import uvicorn
+import websockets
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 
 from config import (
+    ASR_CHUNK_SECONDS,
     ASR_DEVICE,
+    ASR_SERVER_HOST,
+    ASR_SERVER_PORT,
+    LLM_SERVER_URL,
     SAMPLE_RATE,
 )
 
@@ -156,7 +161,8 @@ class SentenceBuffer:
     def __init__(self):
         self._fragment = ""              # 累积中的文本
         self._sentences: list[str] = []   # 已输出的完整句子（原文）
-        self._min_chars = 12              # 最少累积多少字输出一次
+        self._min_chars = 12              # 最少累积多少字输出一次（立即推送原文）
+        self._min_punc_chars = 40         # 累积多少字才触发标点修正（越长标点越准）
 
     def feed(self, raw_texts: list[str], is_final: bool = False) -> list[dict]:
         """
@@ -188,10 +194,15 @@ class SentenceBuffer:
 
         return out
 
+    @property
+    def pending_text(self) -> str:
+        """当前缓冲区中的文本（已输出原文但尚未标点修正的部分）。"""
+        return self._fragment
+
 
 # ── FastAPI 应用 ──
 
-app = FastAPI(title="实时语音转写（流式）")
+app = FastAPI(title="实时语音转写 + LLM 摘要（流式）")
 
 
 @app.on_event("startup")
@@ -210,7 +221,19 @@ async def websocket_audio(websocket: WebSocket):
 
     session = StreamSession()
     sentence_buf = SentenceBuffer()
-    _pending_corrections: list[asyncio.Task] = []
+    llm_ws = None
+    last_llm_time = 0
+    _pending_corrections: list[asyncio.Task] = []  # 追踪异步标点任务
+    _punc_pool: list[str] = []  # 等待批量标点修正的原文列表
+
+    # 连接 LLM 服务
+    try:
+        llm_ws = await asyncio.wait_for(
+            websockets.connect(LLM_SERVER_URL, ping_interval=None), timeout=5
+        )
+        logger.info("✅ 已连接 LLM 摘要服务")
+    except Exception:
+        logger.warning("⚠️ LLM 摘要服务未连接，仅显示转写")
 
     await websocket.send_json({"type": "status", "content": "已连接，流式转写已就绪"})
 
@@ -262,11 +285,24 @@ async def websocket_audio(websocket: WebSocket):
                 final_results = session.feed_audio(b"", is_final=True)
                 items = sentence_buf.feed(final_results, is_final=True)
                 for item in items:
-                    corrected = add_punctuation(item["raw"])
+                    _punc_pool.append(item["raw"])
+                    # 立即推送原文
                     await websocket.send_json({
                         "type": "transcription",
-                        "text": corrected or item["raw"],
+                        "text": item["raw"],
                     })
+
+                # 最后：对池中所有待修正文本做一次批量标点
+                if _punc_pool:
+                    combined = "".join(_punc_pool)
+                    corrected = add_punctuation(combined)
+                    if corrected and corrected != combined:
+                        await websocket.send_json({
+                            "type": "transcription_corrected",
+                            "raws": list(_punc_pool),
+                            "text": corrected,
+                        })
+                    _punc_pool.clear()
                 break
 
             # 处理音频
@@ -276,26 +312,103 @@ async def websocket_audio(websocket: WebSocket):
 
                 for item in items:
                     raw_text = item["raw"]
-                    # 立即推送原文
+                    # 1. 立即推送原文
                     await websocket.send_json({
                         "type": "transcription",
                         "text": raw_text,
                     })
-                    # 异步加标点，完成后推送修正
-                    if not item["is_final"]:
+
+                    # 2. 加入标点池
+                    _punc_pool.append(raw_text)
+
+                    # 3. 池中文本累积够长时，触发批量异步标点修正
+                    pool_text = "".join(_punc_pool)
+                    if len(pool_text) >= 40:
+                        batch = list(_punc_pool)
+                        _punc_pool.clear()
                         task = asyncio.create_task(
-                            _correct_and_push(websocket, raw_text)
+                            _batch_correct(websocket, batch)
                         )
                         _pending_corrections.append(task)
-                        # 清理已完成的任务
+                        # 清理已完成任务
                         _pending_corrections[:] = [
                             t for t in _pending_corrections if not t.done()
                         ]
+
+                # 空闲时试探 LLM 回复
+                if llm_ws:
+                    await _check_llm_reply(llm_ws, websocket)
+                    await _check_llm_reply(llm_ws, websocket)
 
     except WebSocketDisconnect:
         logger.info("🖥️ 浏览器已断开")
     except Exception as e:
         logger.error(f"WebSocket 错误: {e}", exc_info=True)
+    finally:
+        # ── 停止后：全文发给 LLM 做摘要 ──
+        all_sentences = sentence_buf._sentences
+        if all_sentences and llm_ws:
+            full_text = "".join(all_sentences)
+            logger.info(f"📤 发送全文给 LLM ({len(full_text)} 字符)")
+            try:
+                await llm_ws.send(json.dumps({"text": full_text, "is_final": True}))
+                while True:
+                    try:
+                        resp = await asyncio.wait_for(llm_ws.recv(), timeout=30)
+                        data = json.loads(resp)
+                        if data.get("type") == "llm_summary":
+                            await websocket.send_json({
+                                "type": "summary",
+                                "content": data.get("content", ""),
+                            })
+                            break
+                    except asyncio.TimeoutError:
+                        break
+            except Exception as e:
+                logger.error(f"LLM 摘要失败: {e}")
+
+        await websocket.send_json({"type": "summary_done"})
+        if llm_ws:
+            await llm_ws.close()
+
+
+async def _batch_correct(ws: WebSocket, raws: list[str]):
+    """
+    批量标点修正：将多个原文片段合并后调用 ct-punc，
+    完成后推送修正到前端替换。
+    """
+    if not raws:
+        return
+    combined = "".join(raws)
+    try:
+        loop = asyncio.get_running_loop()
+        corrected = await loop.run_in_executor(None, add_punctuation, combined)
+        if corrected and corrected != combined:
+            try:
+                await ws.send_json({
+                    "type": "transcription_corrected",
+                    "raws": raws,
+                    "text": corrected,
+                })
+            except Exception:
+                pass
+    except asyncio.CancelledError:
+        pass
+    except Exception as e:
+        logger.debug(f"批量标点修正失败: {e}")
+
+
+async def _check_llm_reply(llm_ws, browser_ws):
+    """非阻塞检查 LLM 是否有推送（空闲时调用）。"""
+    try:
+        resp = await asyncio.wait_for(llm_ws.recv(), timeout=0.01)
+        data = json.loads(resp)
+        if data.get("type") == "llm_summary":
+            await browser_ws.send_json({
+                "type": "summary",
+                "content": data.get("content", ""),
+            })
+    except asyncio.TimeoutError:
         pass
     except Exception:
         pass
