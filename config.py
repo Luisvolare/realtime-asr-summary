@@ -42,18 +42,17 @@ LLM_API_KEY = "sk-REDACTED"                      # Ollama 不需要真实 key
 LLM_MODEL_NAME = "deepseek-v4-flash"              # 模型名称
 
 # ── LLM 摘要 Prompt ──
-SUMMARY_SYSTEM_PROMPT = """你是一个实时会议摘要助手。根据用户的语音输入，实时生成会议纪要。
+SUMMARY_SYSTEM_PROMPT = """你是一个会议摘要助手。根据用户的语音输入，生成简洁的会议纪要。
 
 要求：
 1. 分条列出关键要点和决策
 2. 每句话尽量简洁
-3. 每次有新内容时，在"📌 最新要点"中输出新增内容
-4. 在"📋 完整纪要"中输出累计的所有要点
+3. 用简洁的 Markdown 格式
 
 当前会议记录：
 {history}
 
-请更新摘要："""
+请生成摘要："""
 
 # 上下文保留最近 N 句
 MAX_HISTORY_SENTENCES = 30
