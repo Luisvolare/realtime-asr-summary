@@ -223,8 +223,9 @@ async def websocket_audio(websocket: WebSocket):
     sentence_buf = SentenceBuffer()
     llm_ws = None
     last_llm_time = 0
-    _pending_corrections: list[asyncio.Task] = []  # 追踪异步标点任务
-    _punc_pool: list[str] = []  # 等待批量标点修正的原文列表
+    _full_raw = ""              # 全部累积原文（从头到尾）
+    _last_punc_len = 0          # 上次已标点修正的字数位置
+    _punc_task: asyncio.Task | None = None  # 当前的异步标点任务
 
     # 连接 LLM 服务
     try:
@@ -277,32 +278,28 @@ async def websocket_audio(websocket: WebSocket):
             if is_stop:
                 logger.info("⏹️ 停止录音")
                 # 取消未完成的异步标点任务
-                for t in _pending_corrections:
-                    t.cancel()
-                _pending_corrections.clear()
+                if _punc_task:
+                    _punc_task.cancel()
+                    _punc_task = None
 
                 # 刷新最后一段音频
                 final_results = session.feed_audio(b"", is_final=True)
                 items = sentence_buf.feed(final_results, is_final=True)
                 for item in items:
-                    _punc_pool.append(item["raw"])
-                    # 立即推送原文
+                    _full_raw += item["raw"]
                     await websocket.send_json({
                         "type": "transcription",
                         "text": item["raw"],
                     })
 
-                # 最后：对池中所有待修正文本做一次批量标点
-                if _punc_pool:
-                    combined = "".join(_punc_pool)
-                    corrected = add_punctuation(combined)
-                    if corrected and corrected != combined:
+                # 最后：对全文做一次同步标点
+                if _full_raw:
+                    corrected = add_punctuation(_full_raw)
+                    if corrected and corrected != _full_raw:
                         await websocket.send_json({
-                            "type": "transcription_corrected",
-                            "raws": list(_punc_pool),
+                            "type": "transcription_full",
                             "text": corrected,
                         })
-                    _punc_pool.clear()
                 break
 
             # 处理音频
@@ -312,32 +309,26 @@ async def websocket_audio(websocket: WebSocket):
 
                 for item in items:
                     raw_text = item["raw"]
+                    _full_raw += raw_text
+
                     # 1. 立即推送原文
                     await websocket.send_json({
                         "type": "transcription",
                         "text": raw_text,
                     })
 
-                    # 2. 加入标点池
-                    _punc_pool.append(raw_text)
-
-                    # 3. 池中文本累积够长时，触发批量异步标点修正
-                    pool_text = "".join(_punc_pool)
-                    if len(pool_text) >= 40:
-                        batch = list(_punc_pool)
-                        _punc_pool.clear()
-                        task = asyncio.create_task(
-                            _batch_correct(websocket, batch)
+                    # 2. 新文本累积够长时，异步用全文加标点
+                    new_text_len = len(_full_raw) - _last_punc_len
+                    if new_text_len >= 40:
+                        _last_punc_len = len(_full_raw)
+                        if _punc_task:
+                            _punc_task.cancel()
+                        _punc_task = asyncio.create_task(
+                            _full_correct(websocket, _full_raw)
                         )
-                        _pending_corrections.append(task)
-                        # 清理已完成任务
-                        _pending_corrections[:] = [
-                            t for t in _pending_corrections if not t.done()
-                        ]
 
                 # 空闲时试探 LLM 回复
                 if llm_ws:
-                    await _check_llm_reply(llm_ws, websocket)
                     await _check_llm_reply(llm_ws, websocket)
 
     except WebSocketDisconnect:
@@ -372,22 +363,21 @@ async def websocket_audio(websocket: WebSocket):
             await llm_ws.close()
 
 
-async def _batch_correct(ws: WebSocket, raws: list[str]):
+async def _full_correct(ws: WebSocket, full_raw: str):
     """
-    批量标点修正：将多个原文片段合并后调用 ct-punc，
-    完成后推送修正到前端替换。
+    全文标点修正：拿全部累积原文调用 ct-punc，
+    完成后推送 transcription_full 让前端替换全部内容。
+    ct-punc 看到完整上下文，句子边界判断准确。
     """
-    if not raws:
+    if not full_raw:
         return
-    combined = "".join(raws)
     try:
         loop = asyncio.get_running_loop()
-        corrected = await loop.run_in_executor(None, add_punctuation, combined)
-        if corrected and corrected != combined:
+        corrected = await loop.run_in_executor(None, add_punctuation, full_raw)
+        if corrected and corrected != full_raw:
             try:
                 await ws.send_json({
-                    "type": "transcription_corrected",
-                    "raws": raws,
+                    "type": "transcription_full",
                     "text": corrected,
                 })
             except Exception:
@@ -395,7 +385,7 @@ async def _batch_correct(ws: WebSocket, raws: list[str]):
     except asyncio.CancelledError:
         pass
     except Exception as e:
-        logger.debug(f"批量标点修正失败: {e}")
+        logger.debug(f"全文标点修正失败: {e}")
 
 
 async def _check_llm_reply(llm_ws, browser_ws):
