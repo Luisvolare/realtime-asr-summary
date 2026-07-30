@@ -99,7 +99,6 @@ class StreamSession:
         self.model = get_asr_model()
         self.cache = {}             # 流式状态缓存
         self.buffer = np.array([], dtype=np.float32)
-        self.all_text = []          # 历史最终文本
         self.total_samples = 0
 
     def feed_audio(self, pcm_bytes: bytes, is_final: bool = False) -> list[str]:
@@ -151,8 +150,63 @@ class StreamSession:
     def reset(self):
         self.cache = {}
         self.buffer = np.array([], dtype=np.float32)
-        self.all_text = []
         self.total_samples = 0
+
+
+class SentenceBuffer:
+    """
+    句子级缓冲：将流式输出的文本碎片组装成完整句子再输出。
+    
+    流式模型每 300ms 输出几个字的碎片，SentenceBuffer 将它们累积起来，
+    遇到句尾标点（。！？.!?）时切出完整句子，保留尾部不完整片段。
+    """
+
+    def __init__(self):
+        self._fragment = ""          # 未完成的句子片段
+        self._sentences: list[str] = []  # 已输出的完整句子
+
+    def feed(self, raw_texts: list[str], is_final: bool = False) -> list[str]:
+        """
+        送入一批流式文本碎片 → 返回新产生的完整句子列表。
+        """
+        completed: list[str] = []
+
+        for text in raw_texts:
+            if not text:
+                continue
+
+            # 拼接到当前片段
+            self._fragment += text
+
+            # 按句尾标点切分
+            while True:
+                # 找最近的句尾标点
+                idx = -1
+                for p in "。！？.!?\n":
+                    pos = self._fragment.find(p)
+                    if pos != -1 and (idx == -1 or pos < idx):
+                        idx = pos
+
+                if idx == -1:
+                    break  # 没有完整句子
+
+                # 切出完整句子（含标点）
+                sentence = self._fragment[:idx + 1].strip()
+                self._fragment = self._fragment[idx + 1:]
+
+                if sentence and sentence not in self._sentences[-2:]:
+                    completed.append(sentence)
+                    self._sentences.append(sentence)
+
+        # 最后一段：把剩余片段作为整体输出
+        if is_final and self._fragment.strip():
+            final_text = self._fragment.strip()
+            if final_text not in self._sentences[-2:]:
+                completed.append(final_text)
+                self._sentences.append(final_text)
+            self._fragment = ""
+
+        return completed
 
 
 # ── FastAPI 应用 ──
@@ -175,6 +229,7 @@ async def websocket_audio(websocket: WebSocket):
     logger.info(f"🖥️ 浏览器已连接: {websocket.client}")
 
     session = StreamSession()
+    sentence_buf = SentenceBuffer()
     llm_ws = None
     last_llm_time = 0
 
@@ -230,9 +285,9 @@ async def websocket_audio(websocket: WebSocket):
                 logger.info("⏹️ 停止录音")
                 # 刷新最后一段音频
                 final_results = session.feed_audio(b"", is_final=True)
-                for text in final_results:
-                    text_with_punc = add_punctuation(text)
-                    session.all_text.append(text_with_punc)
+                sentences = sentence_buf.feed(final_results, is_final=True)
+                for sent in sentences:
+                    text_with_punc = add_punctuation(sent)
                     await websocket.send_json({"type": "transcription", "text": text_with_punc})
                 break
 
@@ -240,15 +295,14 @@ async def websocket_audio(websocket: WebSocket):
             if pcm_data and len(pcm_data) > 0:
                 texts = session.feed_audio(pcm_data)
 
-                # 稳定文本去重 + 加标点后推送
-                for text in texts:
-                    if text not in session.all_text[-3:]:
-                        text_with_punc = add_punctuation(text)
-                        session.all_text.append(text_with_punc)
-                        await websocket.send_json({
-                            "type": "transcription",
-                            "text": text_with_punc,
-                        })
+                # 碎片组装成完整句子后推送
+                sentences = sentence_buf.feed(texts)
+                for sent in sentences:
+                    text_with_punc = add_punctuation(sent)
+                    await websocket.send_json({
+                        "type": "transcription",
+                        "text": text_with_punc,
+                    })
 
                 # 空闲时试探 LLM 回复
                 if llm_ws:
@@ -260,8 +314,9 @@ async def websocket_audio(websocket: WebSocket):
         logger.error(f"WebSocket 错误: {e}", exc_info=True)
     finally:
         # ── 停止后：全文发给 LLM 做摘要 ──
-        if session.all_text and llm_ws:
-            full_text = "，".join(session.all_text)
+        all_sentences = sentence_buf._sentences
+        if all_sentences and llm_ws:
+            full_text = "".join(all_sentences)
             logger.info(f"📤 发送全文给 LLM ({len(full_text)} 字符)")
             try:
                 await llm_ws.send(json.dumps({"text": full_text, "is_final": True}))
