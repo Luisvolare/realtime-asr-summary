@@ -249,7 +249,7 @@ async def websocket_audio(websocket: WebSocket):
             if isinstance(raw, str):
                 try:
                     msg = json.loads(raw)
-                    if msg.get("action") == "stop":
+                    if msg.get("action") in ("stop", "end"):
                         is_stop = True
                     elif msg.get("action") == "audio":
                         b64 = msg.get("data", "")
@@ -265,7 +265,7 @@ async def websocket_audio(websocket: WebSocket):
                 elif "text" in raw:
                     try:
                         msg = json.loads(raw["text"])
-                        if msg.get("action") == "stop":
+                        if msg.get("action") in ("stop", "end"):
                             is_stop = True
                         elif msg.get("action") == "audio":
                             b64 = msg.get("data", "")
