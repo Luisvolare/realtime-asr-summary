@@ -49,10 +49,11 @@ def _popen(cmd, name="service"):
 
 def start_asr_server():
     """启动 FunASR Server（OpenAI 兼容 API）。"""
-    from config import ASR_SERVER_HOST, ASR_SERVER_PORT, ASR_DEVICE, ASR_MODEL
+    from config import ASR_SERVER_HOST, ASR_SERVER_PORT, ASR_DEVICE, ASR_MODEL, ASR_MODEL_PATH
 
-    logger.info(f"   模型: {ASR_MODEL}, 设备: {ASR_DEVICE}, 端口: {ASR_SERVER_PORT}")
-    logger.info(f"   首次启动会下载模型（约 900MB），请耐心等待...")
+    effective_model = ASR_MODEL_PATH if ASR_MODEL_PATH else ASR_MODEL
+    logger.info(f"   模型: {effective_model} (API名: {ASR_MODEL}), 设备: {ASR_DEVICE}, 端口: {ASR_SERVER_PORT}")
+    logger.info(f"   首次启动会下载模型，请耐心等待...")
 
     cmd = [
         sys.executable, "-m", "funasr.bin.server",
@@ -61,6 +62,8 @@ def start_asr_server():
         "--device", ASR_DEVICE,
         "--model", ASR_MODEL,
     ]
+    if ASR_MODEL_PATH:
+        cmd += ["--model-path", ASR_MODEL_PATH]
     return _popen(cmd, "ASR Server")
 
 
