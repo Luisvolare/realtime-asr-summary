@@ -1,7 +1,8 @@
 """
 Web 服务器 — 浏览器实时语音转写 + LLM 摘要
 ===========================================
-直接加载 SenseVoiceSmall 模型，内置标点，精度高、CPU 快。
+Paraformer-zh + N-gram 语言模型 + VAD + 标点恢复
+完整 pipeline，精度优先。
 """
 
 import asyncio
@@ -35,26 +36,28 @@ def get_asr_model():
     global _asr_model
     if _asr_model is None:
         from funasr import AutoModel
-        logger.info("⏳ 加载 SenseVoiceSmall 模型...")
+        logger.info("⏳ 加载 Paraformer-zh + N-gram LM + VAD + Punc...")
         t0 = time.time()
         _asr_model = AutoModel(
-            model="iic/SenseVoiceSmall",
+            model="paraformer-zh",
+            vad_model="fsmn-vad",
+            punc_model="ct-punc",
+            rescore_model="damo/speech_ngram_lm_zh-cn-ai-wesp-fst",
             device=ASR_DEVICE,
             disable_update=True,
         )
-        logger.info(f"✅ SenseVoiceSmall 加载完成 ({time.time()-t0:.1f}s)")
+        logger.info(f"✅ 全部模型加载完成 ({time.time()-t0:.1f}s)")
     return _asr_model
 
 
 class AudioBuffer:
-    """累积音频，攒够时长后送 SenseVoice 整段转写。"""
+    """累积音频，攒够时长后送模型转写。"""
 
     def __init__(self, chunk_seconds: float = 3.0):
         self.target_samples = int(SAMPLE_RATE * chunk_seconds)
         self.buffer = np.array([], dtype=np.float32)
 
     def feed(self, pcm_bytes: bytes) -> list[np.ndarray]:
-        """送入 PCM16 → 返回可以转写的音频块列表（每次 0 或 1 个）。"""
         chunk = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
         self.buffer = np.concatenate([self.buffer, chunk])
         if len(self.buffer) >= self.target_samples:
@@ -109,7 +112,6 @@ async def websocket_audio(websocket: WebSocket):
             pcm_data = None
             is_stop = False
 
-            # 解析消息
             if isinstance(raw, str):
                 try:
                     msg = json.loads(raw)
@@ -140,13 +142,12 @@ async def websocket_audio(websocket: WebSocket):
 
             if is_stop:
                 logger.info("⏹️ 停止录音")
-                # 处理剩余音频
                 remaining = buf.flush()
-                audio_blocks = [remaining] if remaining is not None else []
-                for block in audio_blocks:
+                blocks = [remaining] if remaining is not None else []
+                for block in blocks:
                     loop = asyncio.get_running_loop()
                     result = await loop.run_in_executor(
-                        None, lambda: model.generate(input=block, language="auto", use_itn=True)
+                        None, lambda: model.generate(input=block)
                     )
                     text = result[0].get("text", "").strip()
                     if text:
@@ -159,7 +160,7 @@ async def websocket_audio(websocket: WebSocket):
                 for block in blocks:
                     loop = asyncio.get_running_loop()
                     result = await loop.run_in_executor(
-                        None, lambda: model.generate(input=block, language="auto", use_itn=True)
+                        None, lambda: model.generate(input=block)
                     )
                     text = result[0].get("text", "").strip()
                     if text:
@@ -171,7 +172,6 @@ async def websocket_audio(websocket: WebSocket):
     except Exception as e:
         logger.error(f"WebSocket 错误: {e}", exc_info=True)
     finally:
-        # ── LLM 摘要 ──
         if transcript_history and llm_ws:
             full_text = "".join(transcript_history)
             logger.info(f"📤 发送全文给 LLM ({len(full_text)} 字符)")
@@ -195,8 +195,6 @@ async def websocket_audio(websocket: WebSocket):
         await websocket.send_json({"type": "summary_done"})
         if llm_ws:
             await llm_ws.close()
-        if transcript_history:
-            logger.info(f"本段共转写 {len(transcript_history)} 段")
 
 
 # ── 页面路由 ──
@@ -205,13 +203,12 @@ async def websocket_audio(websocket: WebSocket):
 async def index():
     return FileResponse(STATIC_DIR / "index.html")
 
-
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
 def main():
     logger.info("🌐 Web 服务器: http://localhost:8001")
-    logger.info("   模型: SenseVoiceSmall (CPU, 内置标点)")
+    logger.info("   模型: Paraformer-zh + N-gram LM + VAD + Punc")
     uvicorn.run(app, host="0.0.0.0", port=8001, log_level="info",
                 timeout_keep_alive=120)
 

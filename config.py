@@ -22,11 +22,6 @@ ASR_SERVER_URL = f"http://{ASR_SERVER_HOST}:{ASR_SERVER_PORT}/v1"
 # 精度优先级: paraformer-large > sensevoice > paraformer-zh-streaming > paraformer-zh
 # CPU 推荐: sensevoice（自带标点，速度最快）
 # 最高精度（需 GPU）: FunAudioLLM/Fun-ASR-Nano-2512
-# ASR 模型
-# web_server.py 直接加载模型做转写（不依赖 funasr-server）
-#   sensevoice          → SenseVoiceSmall（推荐 CPU，精度高，内置标点）
-#   paraformer-zh       → Paraformer（中英，需额外标点模型）
-#   paraformer-zh-streaming → 流式版 Paraformer（精度略低）
 ASR_MODEL = "sensevoice"
 
 # 非内置模型路径（终端模式使用 funasr-server 时生效）
