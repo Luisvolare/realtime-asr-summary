@@ -155,55 +155,65 @@ class StreamSession:
 
 class SentenceBuffer:
     """
-    句子级缓冲：将流式输出的文本碎片组装成完整句子再输出。
+    句子级缓冲：累积流式碎片 → 整段加标点 → 按句子输出。
     
-    流式模型每 300ms 输出几个字的碎片，SentenceBuffer 将它们累积起来，
-    遇到句尾标点（。！？.!?）时切出完整句子，保留尾部不完整片段。
+    paraformer-zh-streaming 输出的文本不含标点，必须先累积一段，
+    用 ct-punc 加标点后再按 。！？切分成完整句子推送前端。
     """
 
     def __init__(self):
-        self._fragment = ""          # 未完成的句子片段
+        self._fragment = ""             # 未处理的累积文本
         self._sentences: list[str] = []  # 已输出的完整句子
+        self._min_chars = 15             # 最少累积多少字才尝试输出
 
     def feed(self, raw_texts: list[str], is_final: bool = False) -> list[str]:
         """
-        送入一批流式文本碎片 → 返回新产生的完整句子列表。
+        送入一批流式文本碎片 → 累积 → 加标点 → 返回完整句子列表。
         """
         completed: list[str] = []
 
         for text in raw_texts:
             if not text:
                 continue
-
-            # 拼接到当前片段
             self._fragment += text
 
-            # 按句尾标点切分
-            while True:
-                # 找最近的句尾标点
-                idx = -1
-                for p in "。！？.!?\n":
-                    pos = self._fragment.find(p)
-                    if pos != -1 and (idx == -1 or pos < idx):
-                        idx = pos
+        # 文本够长或最后一段时，加标点后切句子输出
+        should_flush = is_final or len(self._fragment) >= self._min_chars
+        if not should_flush:
+            return []
 
-                if idx == -1:
-                    break  # 没有完整句子
+        # 整段加标点
+        punctuated = add_punctuation(self._fragment)
+        if not punctuated.strip():
+            return []
 
-                # 切出完整句子（含标点）
-                sentence = self._fragment[:idx + 1].strip()
-                self._fragment = self._fragment[idx + 1:]
+        # 按句尾标点切分
+        tail = punctuated
+        while True:
+            idx = -1
+            for p in "。！？.!?\n":
+                pos = tail.find(p)
+                if pos != -1 and (idx == -1 or pos < idx):
+                    idx = pos
 
-                if sentence and sentence not in self._sentences[-2:]:
-                    completed.append(sentence)
-                    self._sentences.append(sentence)
+            if idx == -1:
+                break  # 没有更多完整句子
 
-        # 最后一段：把剩余片段作为整体输出
-        if is_final and self._fragment.strip():
-            final_text = self._fragment.strip()
-            if final_text not in self._sentences[-2:]:
-                completed.append(final_text)
-                self._sentences.append(final_text)
+            sentence = tail[:idx + 1].strip()
+            tail = tail[idx + 1:]
+
+            if sentence and sentence not in self._sentences[-2:]:
+                completed.append(sentence)
+                self._sentences.append(sentence)
+
+        # 未完成尾部留在缓冲区，等下一批文本拼上来后再处理
+        self._fragment = tail.strip()
+
+        # 最后一段：强制吐出剩余文本
+        if is_final and self._fragment:
+            if self._fragment not in self._sentences[-2:]:
+                completed.append(self._fragment)
+                self._sentences.append(self._fragment)
             self._fragment = ""
 
         return completed
@@ -283,25 +293,20 @@ async def websocket_audio(websocket: WebSocket):
             # 处理停止
             if is_stop:
                 logger.info("⏹️ 停止录音")
-                # 刷新最后一段音频
                 final_results = session.feed_audio(b"", is_final=True)
                 sentences = sentence_buf.feed(final_results, is_final=True)
                 for sent in sentences:
-                    text_with_punc = add_punctuation(sent)
-                    await websocket.send_json({"type": "transcription", "text": text_with_punc})
+                    await websocket.send_json({"type": "transcription", "text": sent})
                 break
 
             # 处理音频
             if pcm_data and len(pcm_data) > 0:
                 texts = session.feed_audio(pcm_data)
-
-                # 碎片组装成完整句子后推送
                 sentences = sentence_buf.feed(texts)
                 for sent in sentences:
-                    text_with_punc = add_punctuation(sent)
                     await websocket.send_json({
                         "type": "transcription",
-                        "text": text_with_punc,
+                        "text": sent,
                     })
 
                 # 空闲时试探 LLM 回复
