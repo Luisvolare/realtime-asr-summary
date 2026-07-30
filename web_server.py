@@ -202,7 +202,7 @@ class SentenceBuffer:
 
 # ── FastAPI 应用 ──
 
-app = FastAPI(title="实时语音转写 + LLM 摘要（流式）")
+app = FastAPI(title="实时语音转写 + LLM 摘要")
 
 
 @app.on_event("startup")

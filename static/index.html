@@ -3,256 +3,316 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>实时语音转写 + LLM 摘要</title>
+<title>实时语音转写 · LLM 摘要</title>
 <style>
+  /* ═══════════════════════════════════
+     DESIGN SYSTEM
+     VARIANCE: 6 | MOTION: 3 | DENSITY: 5
+     ═══════════════════════════════════ */
   :root {
     --bg: #0f172a;
     --surface: #1e293b;
-    --surface2: #334155;
+    --surface-hover: #263249;
+    --border: #334155;
+    --border-subtle: #1e3a5f;
     --text: #f1f5f9;
-    --text2: #94a3b8;
+    --text-secondary: #94a3b8;
+    --text-tertiary: #64748b;
     --accent: #3b82f6;
-    --green: #22c55e;
-    --orange: #f59e0b;
-    --red: #ef4444;
-    --radius: 12px;
+    --accent-hover: #60a5fa;
+    --accent-subtle: rgba(59,130,246,0.12);
+    --success: #22c55e;
+    --success-subtle: rgba(34,197,94,0.12);
+    --warning: #eab308;
+    --danger: #ef4444;
+    --danger-subtle: rgba(239,68,68,0.12);
+    --radius-sm: 6px;
+    --radius-md: 10px;
+    --radius-lg: 14px;
+    --shadow: 0 1px 3px rgba(0,0,0,0.3);
+    --font: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Geist', 'Inter', Roboto, sans-serif;
+    --font-mono: 'JetBrains Mono', 'SF Mono', 'Cascadia Code', monospace;
+    --transition: 150ms cubic-bezier(0.16, 1, 0.3, 1);
   }
+
   * { margin: 0; padding: 0; box-sizing: border-box; }
+
   body {
-    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    font-family: var(--font);
     background: var(--bg);
     color: var(--text);
     min-height: 100vh;
     display: flex;
     flex-direction: column;
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
   }
 
+  /* ═══════════════ HEADER ═══════════════ */
   .header {
-    padding: 16px 24px;
+    padding: 14px 24px;
     background: var(--surface);
-    border-bottom: 1px solid var(--surface2);
+    border-bottom: 1px solid var(--border);
     display: flex;
     align-items: center;
     justify-content: space-between;
-    flex-wrap: wrap;
     gap: 12px;
-  }
-  .header h1 { font-size: 18px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
-  .header h1 span { color: var(--accent); }
-
-  .status-bar {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    font-size: 13px;
-    color: var(--text2);
-  }
-  .dot {
-    width: 10px; height: 10px; border-radius: 50%;
-    background: var(--red); transition: background 0.3s;
     flex-shrink: 0;
   }
-  .dot.ok { background: var(--green); }
-  .dot.warn { background: var(--orange); animation: pulse 1s infinite; }
-
-  @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:0.4} }
-
-  .vu {
-    width: 100px; height: 4px;
-    background: var(--surface2); border-radius: 2px; overflow: hidden;
+  .header h1 {
+    font-size: 16px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--text);
   }
-  .vu-fill { height: 100%; width: 0%; background: var(--green); border-radius: 2px; transition: width 0.08s; }
+  .header h1 span { color: var(--accent); }
 
+  .status-group {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+  .status-dot {
+    width: 8px; height: 8px;
+    border-radius: 50%;
+    background: var(--danger);
+    flex-shrink: 0;
+    transition: background var(--transition);
+  }
+  .status-dot.connected { background: var(--success); }
+  .status-dot.listening { background: var(--success); box-shadow: 0 0 0 3px var(--success-subtle); }
+
+  .vu-meter {
+    width: 80px; height: 4px;
+    background: var(--border);
+    border-radius: 2px;
+    overflow: hidden;
+  }
+  .vu-fill {
+    height: 100%; width: 0%;
+    background: var(--success);
+    border-radius: 2px;
+    transition: width 80ms linear;
+  }
+
+  /* ═══════════════ MAIN LAYOUT ═══════════════ */
   .main {
     flex: 1;
     display: grid;
-    grid-template-columns: 1fr 340px;
-    gap: 12px;
-    padding: 12px 24px;
-    max-width: 1400px;
+    grid-template-columns: 1fr 320px;
+    gap: 10px;
+    padding: 10px 20px;
+    max-width: 1440px;
     margin: 0 auto;
     width: 100%;
+    min-height: 0;
   }
-  @media (max-width: 700px) { .main { grid-template-columns: 1fr; } }
+  @media (max-width: 700px) {
+    .main { grid-template-columns: 1fr; }
+  }
 
   .panel {
     background: var(--surface);
-    border-radius: var(--radius);
+    border-radius: var(--radius-lg);
+    border: 1px solid var(--border);
     display: flex;
     flex-direction: column;
     min-height: 160px;
-    max-height: calc(100vh - 180px);
+    max-height: calc(100vh - 160px);
+    overflow: hidden;
   }
   .panel-head {
     padding: 10px 14px;
-    font-size: 13px;
-    color: var(--text2);
-    border-bottom: 1px solid var(--surface2);
-    display: flex; justify-content: space-between;
-  }
-  .panel-body { flex: 1; padding: 0; overflow: hidden; display: flex; flex-direction: column; }
-  .panel-body textarea {
-    width: 100%; height: 100%; min-height: 220px;
-    background: var(--bg); color: var(--text);
-    border: none; padding: 14px;
-    font-size: 15px; line-height: 1.7;
-    resize: none; outline: none;
-    font-family: inherit;
-    overflow-y: auto;
-  }
-  .panel-body textarea::placeholder { color: var(--surface2); }
-  /* 有内容时的左边框指示 */
-  .panel-body textarea:not(:placeholder-shown) {
-    border-left: 3px solid var(--accent);
-    padding-left: 11px;
-  }
-
-  .trans-active {
-    border-left: 3px solid var(--accent) !important;
-    padding-left: 11px !important;
-    transition: border-color 0.3s;
-  }
-  .trans-active.receiving {
-    border-left-color: var(--green);
-    box-shadow: inset 3px 0 6px -4px rgba(34,197,94,0.3);
-  }
-
-  .summary-scroll {
-    flex: 1; overflow-y: auto;
-    min-height: 0;
-    padding: 14px;
-  }
-  .summary-content {
-    white-space: pre-wrap; line-height: 1.7; font-size: 14px;
-  }
-  .summary-empty {
-    text-align: center; color: var(--text2); font-size: 13px;
-    padding: 40px 20px;
-  }
-  .summary-empty small { color: var(--surface2); }
-
-  .footer {
-    padding: 12px 24px;
-    display: flex; align-items: center; justify-content: space-between;
-    border-top: 1px solid var(--surface);
-    flex-wrap: wrap; gap: 12px;
-  }
-  .btn {
-    width: 56px; height: 56px; border-radius: 50%;
-    border: 3px solid var(--accent);
-    background: var(--surface);
-    color: var(--accent);
-    font-size: 24px;
-    cursor: pointer; transition: all 0.3s;
-    display: flex; align-items: center; justify-content: center;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
     flex-shrink: 0;
   }
-  .btn:hover { background: var(--accent); color: #fff; }
-  .btn.rec { border-color: var(--red); color: var(--red); }
-  .btn.rec:hover { background: var(--red); color: #fff; }
-  .btn.loading {
-    border-color: var(--orange); color: var(--orange);
-    animation: pulse 1s infinite; pointer-events: none;
+  .panel-head .count {
+    font-size: 11px;
+    font-weight: 400;
+    color: var(--text-tertiary);
+    letter-spacing: normal;
+    text-transform: none;
   }
-  .btn:disabled { opacity: 0.5; pointer-events: none; }
 
-  .hint { font-size: 13px; color: var(--text2); }
-  .links { font-size: 12px; color: var(--text2); }
-  .links a { color: var(--accent); text-decoration: none; }
-  .links a:hover { text-decoration: underline; }
-
-  .error-msg {
-    background: rgba(239,68,68,0.15); border: 1px solid rgba(239,68,68,0.3);
-    color: #fca5a5; padding: 10px 14px; border-radius: 8px; margin: 8px 0; font-size: 13px;
+  .panel-body {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
   }
-  .dl-btn {
-    background: var(--accent); color: #fff; border: none;
-    padding: 6px 16px; border-radius: 6px; font-size: 13px;
-    cursor: pointer; transition: background 0.2s;
-    display: inline-flex; align-items: center; gap: 4px;
-  }
-  .dl-btn:hover { background: #2563eb; }
-  .dl-btn:active { transform: scale(0.97); }
 
-  /* 底部按钮栏 */
-  .ctrl-group { display:flex; align-items:center; gap:8px; }
+  /* 转录文本域 */
+  .trans-area {
+    width: 100%; height: 100%;
+    min-height: 200px;
+    background: var(--bg);
+    color: var(--text);
+    border: none;
+    padding: 14px 16px;
+    font-size: 14px;
+    line-height: 1.7;
+    resize: none; outline: none;
+    font-family: var(--font);
+    overflow-y: auto;
+  }
+  .trans-area::placeholder { color: var(--text-tertiary); }
+  .trans-area:not(:placeholder-shown) {
+    border-left: 2px solid var(--accent);
+  }
+  .trans-area::-webkit-scrollbar { width: 4px; }
+  .trans-area::-webkit-scrollbar-thumb { background: var(--border); border-radius: 2px; }
+
+  /* 摘要面板 */
+  .summary-scroll {
+    flex: 1; overflow-y: auto;
+    padding: 14px 16px;
+    min-height: 0;
+    font-size: 13px;
+    line-height: 1.7;
+  }
+  .summary-scroll::-webkit-scrollbar { width: 4px; }
+  .summary-scroll::-webkit-scrollbar-thumb { background: var(--border); border-radius: 2px; }
+  .summary-empty {
+    color: var(--text-tertiary);
+    text-align: center;
+    padding: 32px 16px;
+    font-size: 13px;
+  }
+  .summary-empty small { display: block; margin-top: 4px; font-size: 11px; color: var(--border); }
+  .summary-content {
+    white-space: pre-wrap;
+    font-size: 13px;
+    line-height: 1.7;
+  }
+
+  /* ═══════════════ FOOTER / CONTROLS ═══════════════ */
+  .footer {
+    padding: 10px 20px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    border-top: 1px solid var(--border);
+    flex-shrink: 0;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .ctrl-group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
   .ctrl-btn {
-    width: 44px; height: 44px; border-radius: 50%;
-    border: 2px solid var(--surface2);
-    background: var(--surface);
-    color: var(--text2);
-    font-size: 18px;
-    cursor: pointer; transition: all 0.2s;
-    display: flex; align-items: center; justify-content: center;
+    width: 38px; height: 38px;
+    border-radius: 50%;
+    border: 1.5px solid var(--border);
+    background: transparent;
+    cursor: pointer;
+    transition: all var(--transition);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-secondary);
   }
-  .ctrl-btn:hover { border-color: var(--accent); color: var(--accent); background: var(--bg); }
-  .ctrl-btn:disabled { opacity: 0.35; cursor: not-allowed; pointer-events: none; }
+  .ctrl-btn svg { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 1.8; }
+  .ctrl-btn:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-subtle); }
+  .ctrl-btn:disabled { opacity: 0.3; pointer-events: none; }
+
   .ctrl-btn.primary {
-    width: 52px; height: 52px; border-width: 3px;
-    border-color: var(--accent); color: var(--accent); font-size: 22px;
+    width: 44px; height: 44px;
+    border-color: var(--accent);
+    color: var(--accent);
+    border-width: 2px;
   }
   .ctrl-btn.primary:hover { background: var(--accent); color: #fff; }
-  .ctrl-btn.primary.rec { border-color: var(--red); color: var(--red); animation: pulse 1s infinite; }
-  .ctrl-btn.primary.rec:hover { background: var(--red); color: #fff; }
-  .ctrl-btn.danger { border-color: var(--red); color: var(--red); }
-  .ctrl-btn.danger:hover { background: var(--red); color: #fff; }
-  .ctrl-btn.warn { border-color: var(--orange); color: var(--orange); }
-  .ctrl-btn.warn:hover { background: var(--orange); color: #fff; }
+  .ctrl-btn.danger { border-color: var(--danger); color: var(--danger); }
+  .ctrl-btn.danger:hover { background: var(--danger-subtle); }
 
-  /* 自定义滚动条 */
-  .panel-body textarea::-webkit-scrollbar,
-  .summary-scroll::-webkit-scrollbar {
-    width: 5px;
+  .hint-text {
+    font-size: 12px;
+    color: var(--text-tertiary);
+    min-width: 120px;
   }
-  .panel-body textarea::-webkit-scrollbar-track,
-  .summary-scroll::-webkit-scrollbar-track {
+
+  .dl-btn {
     background: transparent;
+    color: var(--text-secondary);
+    border: 1px solid var(--border);
+    padding: 5px 12px;
+    border-radius: var(--radius-sm);
+    font-size: 12px;
+    cursor: pointer;
+    transition: all var(--transition);
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-family: var(--font);
   }
-  .panel-body textarea::-webkit-scrollbar-thumb,
-  .summary-scroll::-webkit-scrollbar-thumb {
-    background: var(--surface2);
-    border-radius: 3px;
-  }
-  .panel-body textarea::-webkit-scrollbar-thumb:hover,
-  .summary-scroll::-webkit-scrollbar-thumb:hover {
-    background: var(--text2);
-  }
+  .dl-btn svg { width: 14px; height: 14px; stroke: currentColor; fill: none; stroke-width: 1.8; }
+  .dl-btn:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-subtle); }
+
+  .footer-links { font-size: 11px; color: var(--text-tertiary); }
+  .footer-links a { color: var(--text-tertiary); text-decoration: none; transition: color var(--transition); }
+  .footer-links a:hover { color: var(--accent); }
+  .footer-links span { margin: 0 4px; }
 </style>
 </head>
 <body>
 
 <div class="header">
-  <h1>🎙️ 实时语音 <span>转写 + 摘要</span></h1>
-  <div class="status-bar">
-    <span class="dot" id="dot"></span>
+  <h1>
+    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/>
+      <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+      <line x1="12" y1="19" x2="12" y2="23"/>
+      <line x1="8" y1="23" x2="16" y2="23"/>
+    </svg>
+    实时语音<span>转写 · 摘要</span>
+  </h1>
+  <div class="status-group">
+    <span class="status-dot" id="statusDot"></span>
     <span id="statusText">未连接</span>
-    <div class="vu"><div class="vu-fill" id="vuFill"></div></div>
+    <div class="vu-meter"><div class="vu-fill" id="vuFill"></div></div>
   </div>
 </div>
 
 <div class="main">
   <div class="panel">
     <div class="panel-head">
-      <span>📝 实时转写</span>
-      <span id="transChars">0 字</span>
+      <span>转写</span>
+      <span class="count" id="transCount">0 字</span>
     </div>
     <div class="panel-body">
-      <textarea id="transcriptArea"
-        placeholder="点击下方 🎤 按钮开始录音&#10;转写结果将实时显示在这里..."
+      <textarea class="trans-area" id="transcriptArea"
+        placeholder="点击下方按钮开始录音&#10;转写结果将显示在这里..."
         readonly></textarea>
     </div>
   </div>
 
   <div class="panel">
     <div class="panel-head">
-      <span>📌 LLM 摘要</span>
-      <span id="summaryStatus">待生成</span>
+      <span>摘要</span>
+      <span class="count" id="summaryStatus">待生成</span>
     </div>
     <div class="panel-body">
-      <div class="summary-scroll">
+      <div class="summary-scroll" id="summaryScroll">
         <div class="summary-empty" id="summaryPlaceholder">
-          停止录音后自动生成全文摘要
-          <br><small>需运行 LLM 服务（Ollama / OpenAI）</small>
+          停止录音后生成全文摘要
+          <small>需运行 LLM 服务</small>
         </div>
         <div class="summary-content" id="summaryContent" style="display:none;"></div>
       </div>
@@ -260,30 +320,38 @@
   </div>
 </div>
 
-  <div class="footer">
-    <div style="display:flex;align-items:center;gap:14px;">
-      <div class="ctrl-group">
-        <button class="ctrl-btn primary" id="btnStart" title="开始录音">🎤</button>
-        <button class="ctrl-btn" id="btnPause" title="暂停" style="display:none;">⏸️</button>
-        <button class="ctrl-btn danger" id="btnEnd" title="结束并生成摘要" style="display:none;">⏹️</button>
-      </div>
-      <span class="hint" id="hintText">点击 🎤 开始</span>
-    </div>
-    <div style="display:flex;align-items:center;gap:10px;">
-      <button id="btnDownload" class="dl-btn" style="display:none;" title="下载 Markdown 文件">
-        📥 下载记录
+<div class="footer">
+  <div style="display:flex;align-items:center;gap:10px;">
+    <div class="ctrl-group">
+      <!-- 开始 -->
+      <button class="ctrl-btn primary" id="btnStart" title="开始录音">
+        <svg viewBox="0 0 24 24"><polygon points="5 3 19 12 5 21 5 3"/></svg>
       </button>
-      <div class="links">
-        <a href="https://github.com/modelscope/FunASR" target="_blank">FunASR</a> ·
-        <a href="https://ollama.com" target="_blank">Ollama</a>
-      </div>
+      <!-- 暂停 -->
+      <button class="ctrl-btn" id="btnPause" title="暂停" style="display:none;">
+        <svg viewBox="0 0 24 24"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
+      </button>
+      <!-- 结束 -->
+      <button class="ctrl-btn danger" id="btnEnd" title="结束并生成摘要" style="display:none;">
+        <svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>
+      </button>
+    </div>
+    <span class="hint-text" id="hintText">点击开始录音</span>
+  </div>
+  <div style="display:flex;align-items:center;gap:8px;">
+    <button class="dl-btn" id="btnDownload" style="display:none;">
+      <svg viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+      下载记录
+    </button>
+    <div class="footer-links">
+      <a href="https://github.com/modelscope/FunASR" target="_blank">FunASR</a>
+      <span>·</span>
+      <a href="https://ollama.com" target="_blank">Ollama</a>
     </div>
   </div>
+</div>
 
 <script>
-// ═══════════════════════════════════════════════
-//  DOM 引用
-// ═══════════════════════════════════════════════
 const WS_URL = `ws://${location.host}/ws/audio`;
 let ws = null;
 let actx = null;
@@ -292,64 +360,45 @@ let processor = null;
 let micStream = null;
 let recording = false;
 let connected = false;
-let paused = false;  // 暂停状态（暂停不触发 LLM）
+let paused = false;
 
 const btnStart = document.getElementById('btnStart');
 const btnPause = document.getElementById('btnPause');
 const btnEnd = document.getElementById('btnEnd');
-const dot = document.getElementById('dot');
+const btnDownload = document.getElementById('btnDownload');
+const dot = document.getElementById('statusDot');
 const sText = document.getElementById('statusText');
 const hint = document.getElementById('hintText');
 const ta = document.getElementById('transcriptArea');
-const tChars = document.getElementById('transChars');
+const tChars = document.getElementById('transCount');
 const vuFill = document.getElementById('vuFill');
+const summaryScroll = document.getElementById('summaryScroll');
 const summaryPlaceholder = document.getElementById('summaryPlaceholder');
 const summaryContent = document.getElementById('summaryContent');
 const summaryStatus = document.getElementById('summaryStatus');
-const btnDownload = document.getElementById('btnDownload');
 
-// 存储摘要文本，供下载使用
 let lastSummaryText = '';
-// 存储多轮摘要历史
 let summaryHistory = [];
 
-// ═══════════════════════════════════════════════
-//  WebSocket
-// ═══════════════════════════════════════════════
-let reconnectTimer = null;
-
+// ═══════════════ WebSocket ═══════════════
 function connect() {
-  // 清除旧的重连定时器
-  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
-  // 关闭旧连接，避免重复
   if (ws) {
     try { ws.onopen = null; ws.onclose = null; ws.onmessage = null; ws.onerror = null; ws.close(); } catch (_) {}
     ws = null;
   }
-
   ws = new WebSocket(WS_URL);
-
   ws.onopen = () => {
     connected = true;
-    setStatus('ok', '已连接');
-    hint.textContent = '点击 🎤 开始';
+    setStatus('connected', '已连接');
+    hint.textContent = '点击开始录音';
     setIdle();
   };
-
   ws.onclose = () => {
-    connected = false;
-    recording = false;
-    paused = false;
+    connected = false; recording = false; paused = false;
     setStatus('disconnected', '未连接');
-    setIdle();
-    btnStart.disabled = false;
+    setIdle(); btnStart.disabled = false;
     hint.textContent = '连接断开，点击重连';
   };
-
-  ws.onerror = () => {
-    // onerror 之后会触发 onclose，不在这里处理
-  };
-
   ws.onmessage = (ev) => {
     try {
       const d = JSON.parse(ev.data);
@@ -364,55 +413,36 @@ function connect() {
     } catch (_) {}
   };
 }
-
 function sendJson(obj) {
   if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
 }
 
-// ═══════════════════════════════════════════════
-//  音频采集（base64 方式，兼容所有浏览器）
-// ═══════════════════════════════════════════════
+// ═══════════════ 音频采集 ═══════════════
 const TARGET_RATE = 16000;
-const SEND_INTERVAL = 2.5; // 秒
+const SEND_INTERVAL = 2.5;
 
 async function startMic() {
   try {
     micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
     actx = new (AudioContext || webkitAudioContext)({ sampleRate: TARGET_RATE });
-
-    // 检查实际采样率
-    const actualRate = actx.sampleRate;
-    if (actualRate !== TARGET_RATE) {
-      console.warn(`浏览器音频采样率 ${actualRate}Hz，目标 ${TARGET_RATE}Hz — 自动适配`);
-    }
-
     source = actx.createMediaStreamSource(micStream);
-
     const bufSize = 4096;
     processor = actx.createScriptProcessor(bufSize, 1, 1);
-
     let pcmBuf = [];
     let lastSend = performance.now();
 
     processor.onaudioprocess = (ev) => {
       if (!recording) return;
-
-      const input = ev.inputBuffer.getChannelData(0); // Float32
-
-      // 音量
+      const input = ev.inputBuffer.getChannelData(0);
       let sum = 0;
       for (let i = 0; i < input.length; i++) sum += Math.abs(input[i]);
       vuFill.style.width = Math.min(100, sum / input.length * 400) + '%';
-
-      // 转 PCM16
       const pcm = new Int16Array(input.length);
       for (let i = 0; i < input.length; i++) {
         const s = Math.max(-1, Math.min(1, input[i]));
         pcm[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
       }
       pcmBuf.push(pcm);
-
-      // 每 SEND_INTERVAL 秒发送一次
       const elapsed = (performance.now() - lastSend) / 1000;
       if (elapsed >= SEND_INTERVAL) {
         const total = pcmBuf.reduce((s, b) => s + b.length, 0);
@@ -420,29 +450,21 @@ async function startMic() {
         let off = 0;
         for (const b of pcmBuf) { merged.set(b, off); off += b.length; }
         pcmBuf = [];
-
-        // 转为 base64 发送
         const bytes = new Uint8Array(merged.buffer);
         let binary = '';
         for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
-        const b64 = btoa(binary);
-
-        sendJson({ action: 'audio', data: b64 });
+        sendJson({ action: 'audio', data: btoa(binary) });
         lastSend = performance.now();
       }
     };
-
     source.connect(processor);
     processor.connect(actx.destination);
-
-    recording = true;
-    paused = false;
-    setStatus('warn', '🎤 录音中');
-    hint.textContent = '正在聆听…';
+    recording = true; paused = false;
+    setStatus('listening', '录音中');
+    hint.textContent = '正在聆听...';
     setRecordingUI();
-
   } catch (err) {
-    showError(`麦克风权限被拒绝: ${err.message}`);
+    showError('麦克风权限被拒绝: ' + err.message);
     stopMic(false);
   }
 }
@@ -453,228 +475,123 @@ function stopMic(triggerLlm) {
   if (source) { try { source.disconnect(); } catch(_){} source = null; }
   if (actx) { actx.close().catch(()=>{}); actx = null; }
   if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
-
   vuFill.style.width = '0%';
-
   if (triggerLlm) {
-    // 结束：触发 LLM 摘要
-    hint.textContent = '正在生成 LLM 摘要…';
+    hint.textContent = '正在生成摘要...';
     summaryPlaceholder.style.display = 'none';
     summaryContent.style.display = 'block';
-    summaryContent.textContent = '⏳ 正在生成摘要…';
+    summaryContent.textContent = '生成中...';
     summaryStatus.textContent = '生成中';
     setButtonsDisabled(true);
     sendJson({ action: 'end' });
   } else {
-    // 暂停：不触发 LLM，显示暂停状态
     hint.textContent = '已暂停';
     setPausedUI();
   }
 }
 
-function afterSummary() {
-  setIdle();
-  hint.textContent = '摘要完成，可再次录音';
-  setStatus('ok', '摘要完成');
-  btnDownload.style.display = 'inline-flex';
-  connected = false;
+// ═══════════════ UI 状态 ═══════════════
+function setStatus(state, text) {
+  dot.className = 'status-dot';
+  if (state === 'connected') dot.classList.add('connected');
+  else if (state === 'listening') dot.classList.add('listening');
+  sText.textContent = text;
 }
-
-// ── 按钮状态辅助 ──
-
 function setIdle() {
-  btnStart.style.display = 'inline-flex';
-  btnStart.textContent = '🎤';
-  btnStart.className = 'ctrl-btn primary';
-  btnStart.disabled = false;
+  btnStart.style.display = 'inline-flex'; btnStart.disabled = false;
   btnPause.style.display = 'none';
   btnEnd.style.display = 'none';
 }
-
 function setRecordingUI() {
   btnStart.style.display = 'none';
-  btnPause.style.display = 'inline-flex';
-  btnPause.className = 'ctrl-btn warn';
-  btnPause.disabled = false;
-  btnEnd.style.display = 'inline-flex';
-  btnEnd.className = 'ctrl-btn danger';
-  btnEnd.disabled = false;
+  btnPause.style.display = 'inline-flex'; btnPause.disabled = false;
+  btnEnd.style.display = 'inline-flex'; btnEnd.disabled = false;
 }
-
 function setPausedUI() {
-  btnStart.style.display = 'inline-flex';
-  btnStart.textContent = '▶️ 继续';
-  btnStart.className = 'ctrl-btn primary';
-  btnStart.disabled = false;
+  btnStart.style.display = 'inline-flex'; btnStart.disabled = false;
   btnPause.style.display = 'none';
-  btnEnd.style.display = 'inline-flex';
-  btnEnd.className = 'ctrl-btn danger';
-  btnEnd.disabled = false;
+  btnEnd.style.display = 'inline-flex'; btnEnd.disabled = false;
 }
-
-function setButtonsDisabled(disabled) {
-  btnStart.disabled = disabled;
-  btnPause.disabled = disabled;
-  btnEnd.disabled = disabled;
-}
-
-// ═══════════════════════════════════════════════
-//  UI
-// ═══════════════════════════════════════════════
-function setStatus(state, text) {
-  dot.className = 'dot';
-  if (state === 'ok') dot.classList.add('ok');
-  else if (state === 'warn') dot.classList.add('warn');
-  sText.textContent = text;
+function setButtonsDisabled(v) {
+  btnStart.disabled = v; btnPause.disabled = v; btnEnd.disabled = v;
 }
 
 function appendText(text) {
-  if (ta.value === '' || ta.value.startsWith('点击下方')) {
-    ta.value = '';
-    ta.classList.add('trans-active');
-  }
-  // 空格分隔，不换行
+  if (ta.value === '' || ta.value.startsWith('点击')) { ta.value = ''; }
   if (ta.value) ta.value += ' ';
   ta.value += text;
   ta.scrollTop = ta.scrollHeight;
-  tChars.textContent = `${ta.value.length} 字`;
-
-  // 闪烁绿色左边框表示正在接收
-  ta.classList.add('receiving');
-  clearTimeout(ta._recvTimer);
-  ta._recvTimer = setTimeout(() => ta.classList.remove('receiving'), 800);
+  tChars.textContent = ta.value.length + ' 字';
 }
-
-function correctText(rawTexts, correctedText) {
-  // 已废弃，保留兼容
-  replaceAllText(correctedText);
-}
-
 function replaceAllText(correctedText) {
-  // 用加标点后的完整文本替换 textarea 全部内容
-  // ct-punc 只加标点不改词，所以文字内容不变
-  const rawLen = ta.value.length;
   ta.value = correctedText;
   ta.scrollTop = ta.scrollHeight;
-  tChars.textContent = `${ta.value.length} 字`;
+  tChars.textContent = ta.value.length + ' 字';
 }
 
 function showSummary(content) {
   lastSummaryText = content || '';
   if (content) {
     const now = new Date();
-    const t = `${String(now.getHours()).padStart(2,'0')}:${String(now.getMinutes()).padStart(2,'0')}`;
-    // 覆盖历史，只保留最新一条
+    const t = String(now.getHours()).padStart(2,'0') + ':' + String(now.getMinutes()).padStart(2,'0');
     summaryHistory = [{ time: t, text: content }];
   }
-
-  // 只展示最新摘要，不累积多段
   summaryPlaceholder.style.display = 'none';
   summaryContent.style.display = 'block';
-  summaryContent.textContent = content || '(摘要为空)';
-  summaryStatus.textContent = '✅ 完成';
+  summaryContent.textContent = content || '(无摘要)';
+  summaryStatus.textContent = '完成';
+}
+
+function afterSummary() {
+  setIdle();
+  hint.textContent = '摘要完成';
+  setStatus('connected', '摘要完成');
+  btnDownload.style.display = 'inline-flex';
+  connected = false;
 }
 
 function showError(msg) {
   const div = document.createElement('div');
-  div.className = 'error-msg';
+  div.style.cssText = 'padding:8px 12px;margin:8px;font-size:12px;color:#fca5a5;background:rgba(239,68,68,0.1);border-radius:6px;';
   div.textContent = msg;
   ta.parentNode.insertBefore(div, ta);
   setTimeout(() => div.remove(), 8000);
 }
 
-// ═══════════════════════════════════════════════
-//  按钮控制
-// ═══════════════════════════════════════════════
-
-// 🎤 开始 / 继续
+// ═══════════════ 按钮控制 ═══════════════
 btnStart.addEventListener('click', () => {
-  if (!connected) { hint.textContent = '正在连接…'; connect(); return; }
-  // 如果之前是暂停状态，恢复录音
-  if (paused) {
-    paused = false;
-    startMic();
-    return;
-  }
-  // 新的一轮（上一轮结束后重新开始）
-  if (ta.value) {
-    ta.value += '\n\n---\n';
-  }
-  ta.classList.add('trans-active');
-  tChars.textContent = ta.value ? `${ta.value.length} 字（继续）` : '0 字';
+  if (!connected) { hint.textContent = '正在连接...'; connect(); return; }
+  if (paused) { paused = false; startMic(); return; }
+  if (ta.value) { ta.value += '\n\n---\n'; }
+  tChars.textContent = ta.value ? ta.value.length + ' 字' : '0 字';
   summaryStatus.textContent = '待生成';
   btnDownload.style.display = 'none';
   lastSummaryText = '';
   startMic();
 });
+btnPause.addEventListener('click', () => { if (recording) { paused = true; stopMic(false); } });
+btnEnd.addEventListener('click', () => { stopMic(true); });
 
-// ⏸️ 暂停（停止录音，不触发 LLM）
-btnPause.addEventListener('click', () => {
-  if (!recording) return;
-  paused = true;
-  stopMic(false);  // 不触发 LLM
-});
-
-// ⏹️ 结束（停止录音 + 触发 LLM 摘要）
-btnEnd.addEventListener('click', () => {
-  stopMic(true);  // 触发 LLM
-});
-
-// ═══════════════════════════════════════════════
-//  下载 Markdown 文件
-// ═══════════════════════════════════════════════
+// ═══════════════ 下载 ═══════════════
 btnDownload.addEventListener('click', () => {
   const now = new Date();
   const pad = (n) => String(n).padStart(2, '0');
-  const dateStr = `${now.getFullYear()}-${pad(now.getMonth()+1)}-${pad(now.getDate())}`;
-  const timeStr = `${pad(now.getHours())}:${pad(now.getMinutes())}`;
-  const ts = `${dateStr}_${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
-
+  const dateStr = now.getFullYear() + '-' + pad(now.getMonth()+1) + '-' + pad(now.getDate());
+  const timeStr = pad(now.getHours()) + ':' + pad(now.getMinutes());
+  const ts = dateStr + '_' + pad(now.getHours()) + pad(now.getMinutes()) + pad(now.getSeconds());
   const transcriptText = ta.value || '(无转写内容)';
-
-  // 摘要（只保留最新一条）
   const summarySection = lastSummaryText || '(无摘要)';
-
-  const md = `# 🎙️ 语音转写记录
-
-**日期**: ${dateStr} ${timeStr}
-
----
-
-## 📝 转写内容
-
-\`\`\`text
-${transcriptText}
-\`\`\`
-
----
-
-## 📌 LLM 摘要
-
-${summarySection}
-
----
-
-*由 FunASR + LLM 自动生成*
-`;
-
+  const md = '# 语音转写记录\n\n**日期**: ' + dateStr + ' ' + timeStr + '\n\n---\n\n## 转写内容\n\n```\n' + transcriptText + '\n```\n\n---\n\n## LLM 摘要\n\n' + summarySection + '\n\n---\n\n*由 FunASR + LLM 自动生成*\n';
   const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
-  a.href = url;
-  a.download = `语音转写_${ts}.md`;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
-
-  hint.textContent = '✅ 文件已下载';
-  setTimeout(() => { hint.textContent = '摘要完成，可再次录音'; }, 2000);
+  a.href = url; a.download = 'speech_' + ts + '.md';
+  document.body.appendChild(a); a.click();
+  document.body.removeChild(a); URL.revokeObjectURL(url);
+  hint.textContent = '文件已下载';
+  setTimeout(() => { hint.textContent = '摘要完成'; }, 2000);
 });
 
-// ═══════════════════════════════════════════════
-//  启动
-// ═══════════════════════════════════════════════
 connect();
 </script>
 </body>
