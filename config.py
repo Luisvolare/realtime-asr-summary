@@ -9,20 +9,20 @@ ASR_SERVER_HOST = "127.0.0.1"
 ASR_SERVER_PORT = 8000
 ASR_SERVER_URL = f"http://{ASR_SERVER_HOST}:{ASR_SERVER_PORT}/v1"
 
-# ASR 模型选择（传给 funasr-server）
-#   auto        → GPU: fun-asr-nano, CPU: sensevoice
-#   sensevoice  → SenseVoiceSmall（推荐 CPU，5 语种，轻量快速）
-#   paraformer  → Paraformer（中英，带时间戳，高精度）
-#   fun-asr-nano→ Fun-ASR-Nano（需 GPU，最高精度）
+# ASR 模型选择
 #
-# 使用非内置模型（如 paraformer-zh-streaming）：
-#   启动时加 --model-path <模型名>
-#   例: funasr-server --device cpu --model-path paraformer-zh-streaming --model paraformer
-ASR_MODEL = "paraformer"
+# web_server.py 直接加载 paraformer-zh-streaming 模型做流式转写，
+# 不依赖 funasr-server。以下配置仅用于终端模式（audio_client.py）
+# 和文件测试（python run.py test）。
+#
+#   sensevoice  → SenseVoiceSmall（CPU 轻量，5 语种）
+#   paraformer  → Paraformer（中英，带时间戳）
+#   fun-asr-nano→ Fun-ASR-Nano（需 GPU）
+ASR_MODEL = "sensevoice"
 
-# 实际加载的模型（为空则使用 ASR_MODEL 的默认值）
-# 设为 "paraformer-zh-streaming" 可切换为流式模型
-ASR_MODEL_PATH = "paraformer-zh-streaming"
+# 非内置模型路径（终端模式使用 funasr-server 时生效）
+# 设为空字符串 "" 则使用 ASR_MODEL 的默认模型
+ASR_MODEL_PATH = ""
 
 # 推理设备：cuda / cpu
 ASR_DEVICE = "cpu"

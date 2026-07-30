@@ -1,9 +1,8 @@
 """
 Web 服务器 — 浏览器实时语音转写 + LLM 摘要
 ===========================================
-提供：
-  1. 静态页面（浏览器前端）
-  2. WebSocket 端点 /ws/audio — 接收浏览器音频 → ASR → LLM → 推回前端
+直接加载 paraformer-zh-streaming 模型实现真正流式转写，
+浏览器音频逐块送入模型，实时输出中间结果。
 """
 
 import asyncio
@@ -20,9 +19,9 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 
-from asr_client import FunASRClient
 from config import (
     ASR_CHUNK_SECONDS,
+    ASR_DEVICE,
     ASR_SERVER_HOST,
     ASR_SERVER_PORT,
     LLM_SERVER_URL,
@@ -37,56 +36,106 @@ logger = logging.getLogger("web-server")
 
 STATIC_DIR = Path(__file__).parent / "static"
 
-# ── 全局 ASR 客户端 ──
-asr_client: FunASRClient | None = None
+# ── 全局：直接加载流式 ASR 模型（不依赖 funasr-server REST API） ──
+_asr_model = None
+
+def get_asr_model():
+    global _asr_model
+    if _asr_model is None:
+        from funasr import AutoModel
+        logger.info("⏳ 加载 paraformer-zh-streaming 模型...")
+        t0 = time.time()
+        _asr_model = AutoModel(
+            model="paraformer-zh-streaming",
+            device=ASR_DEVICE,
+            disable_update=True,
+        )
+        logger.info(f"✅ ASR 模型加载完成 ({time.time()-t0:.1f}s)")
+    return _asr_model
 
 
-class AudioBuffer:
-    """累积 PCM16 数据，到达阈值后取出送 ASR。"""
+# ── 流式会话：管理每个 WebSocket 连接的音频缓存 + 模型状态 ──
 
-    def __init__(self, chunk_seconds: float = ASR_CHUNK_SECONDS):
-        self.target_samples = int(SAMPLE_RATE * chunk_seconds)
+class StreamSession:
+    """管理单个客户端的流式 ASR 状态。"""
+
+    # 流式参数：每帧 960 样本（60ms@16kHz）
+    CHUNK_SIZE = [0, 10, 5]       # [右上文脉, 块帧数, 步长帧数]
+    FRAME_MS = 60                  # 每帧毫秒数
+    STRIDE_FRAMES = 5              # 每次前进帧数
+    STRIDE_SAMPLES = STRIDE_FRAMES * 960  # 每次处理 4800 样本（300ms）
+
+    def __init__(self):
+        self.model = get_asr_model()
+        self.cache = {}             # 流式状态缓存
         self.buffer = np.array([], dtype=np.float32)
+        self.all_text = []          # 历史最终文本
         self.total_samples = 0
 
-    def feed_pcm16(self, pcm16_bytes: bytes) -> list[np.ndarray]:
-        """送入 PCM16 字节 → 返回满 chunk 的 numpy float32 数组列表。"""
-        raw = np.frombuffer(pcm16_bytes, dtype=np.int16).astype(np.float32) / 32768.0
-        self.buffer = np.concatenate([self.buffer, raw])
-        self.total_samples += len(raw)
+    def feed_audio(self, pcm_bytes: bytes, is_final: bool = False) -> list[str]:
+        """
+        送入 PCM16 音频 → 按流式步长切分 → 逐块推理 → 返回新产生的文本列表。
+        """
+        chunk = (
+            np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+        )
+        self.buffer = np.concatenate([self.buffer, chunk])
+        self.total_samples += len(chunk)
 
-        ready = []
-        while len(self.buffer) >= self.target_samples:
-            ready.append(self.buffer[:self.target_samples])
-            self.buffer = self.buffer[self.target_samples:]
-        return ready
+        results = []
 
-    def flush(self) -> np.ndarray | None:
-        """返回剩余的所有音频（不足一个 chunk）。"""
-        if len(self.buffer) == 0:
-            return None
-        data = self.buffer.copy()
+        # 按步长取数据送推理
+        while len(self.buffer) >= self.STRIDE_SAMPLES:
+            seg = self.buffer[:self.STRIDE_SAMPLES]
+            self.buffer = self.buffer[self.STRIDE_SAMPLES:]
+
+            res = self.model.generate(
+                input=seg,
+                cache=self.cache,
+                is_final=False,
+                chunk_size=self.CHUNK_SIZE,
+                encoder_chunk_look_back=4,
+                decoder_chunk_look_back=1,
+            )
+            text = res[0].get("text", "").strip()
+            if text and (not results or text != results[-1]):
+                results.append(text)
+
+        # 如果是最后一块，处理剩余数据
+        if is_final and len(self.buffer) > 0:
+            res = self.model.generate(
+                input=self.buffer,
+                cache=self.cache,
+                is_final=True,
+                chunk_size=self.CHUNK_SIZE,
+                encoder_chunk_look_back=4,
+                decoder_chunk_look_back=1,
+            )
+            text = res[0].get("text", "").strip()
+            if text:
+                results.append(text)
+            self.buffer = np.array([], dtype=np.float32)
+
+        return results
+
+    def reset(self):
+        self.cache = {}
         self.buffer = np.array([], dtype=np.float32)
-        return data
+        self.all_text = []
+        self.total_samples = 0
 
 
 # ── FastAPI 应用 ──
 
-app = FastAPI(title="实时语音转写 + LLM 摘要")
+app = FastAPI(title="实时语音转写 + LLM 摘要（流式）")
 
 
 @app.on_event("startup")
 async def startup():
-    global asr_client
-    asr_client = FunASRClient()
-    ok = await asyncio.get_event_loop().run_in_executor(None, asr_client.check_health)
-    if ok:
-        logger.info("✅ ASR 服务就绪")
-    else:
-        logger.warning(
-            f"⚠️ ASR 服务未就绪 ({ASR_SERVER_HOST}:{ASR_SERVER_PORT})\n"
-            "  请确保已启动: funasr-server --device cpu --model sensevoice"
-        )
+    # 在后台线程加载模型，不阻塞服务启动
+    loop = asyncio.get_event_loop()
+    await loop.run_in_executor(None, get_asr_model)
+    logger.info("✅ ASR 模型就绪")
 
 
 @app.websocket("/ws/audio")
@@ -94,16 +143,9 @@ async def websocket_audio(websocket: WebSocket):
     await websocket.accept()
     logger.info(f"🖥️ 浏览器已连接: {websocket.client}")
 
-    buf = AudioBuffer()
+    session = StreamSession()
     llm_ws = None
-    transcript_history = []
-    asr_healthy = asr_client and asr_client.check_health()
-
-    if not asr_healthy:
-        await websocket.send_json({
-            "type": "error",
-            "content": "ASR 服务未就绪，请先启动 funasr-server"
-        })
+    last_llm_time = 0
 
     # 连接 LLM 服务
     try:
@@ -114,58 +156,70 @@ async def websocket_audio(websocket: WebSocket):
     except Exception:
         logger.warning("⚠️ LLM 摘要服务未连接，仅显示转写")
 
-    await websocket.send_json({"type": "status", "content": "已连接"})
+    await websocket.send_json({"type": "status", "content": "已连接，流式转写已就绪"})
 
     try:
         while True:
-            # 接收消息（兼容文本和二进制）
             raw = await websocket.receive()
 
-            # ── 文本消息：JSON 控制命令 或 base64 音频 ──
+            pcm_data = None
+            is_stop = False
+
+            # 解析消息（兼容多种格式）
             if isinstance(raw, str):
                 try:
                     msg = json.loads(raw)
-                    action = msg.get("action", "")
-                    if action == "stop":
-                        logger.info("⏹️ 停止录音")
-                        break
-                    elif action == "audio":
-                        # base64 编码的 PCM16 音频
+                    if msg.get("action") == "stop":
+                        is_stop = True
+                    elif msg.get("action") == "audio":
                         b64 = msg.get("data", "")
                         if b64:
-                            pcm_bytes = base64.b64decode(b64)
-                            await _process_audio(pcm_bytes, buf, asr_healthy,
-                                                 websocket, transcript_history)
-                    continue
+                            pcm_data = base64.b64decode(b64)
                 except json.JSONDecodeError:
                     pass
-                continue
-
-            # ── 二进制消息：裸 PCM16 字节 ──
-            if isinstance(raw, bytes):
-                await _process_audio(raw, buf, asr_healthy,
-                                     websocket, transcript_history)
-                continue
-
-            # ── 字典消息（Starlette 低层 API） ──
-            if isinstance(raw, dict):
+            elif isinstance(raw, bytes):
+                pcm_data = raw
+            elif isinstance(raw, dict):
                 if "bytes" in raw:
-                    await _process_audio(raw["bytes"], buf, asr_healthy,
-                                         websocket, transcript_history)
+                    pcm_data = raw["bytes"]
                 elif "text" in raw:
                     try:
                         msg = json.loads(raw["text"])
                         if msg.get("action") == "stop":
-                            break
+                            is_stop = True
                         elif msg.get("action") == "audio":
                             b64 = msg.get("data", "")
                             if b64:
-                                pcm_bytes = base64.b64decode(b64)
-                                await _process_audio(pcm_bytes, buf, asr_healthy,
-                                                     websocket, transcript_history)
+                                pcm_data = base64.b64decode(b64)
                     except json.JSONDecodeError:
                         pass
-                continue
+
+            # 处理停止
+            if is_stop:
+                logger.info("⏹️ 停止录音")
+                # 刷新最后一段音频
+                final_results = session.feed_audio(b"", is_final=True)
+                for text in final_results:
+                    session.all_text.append(text)
+                    await websocket.send_json({"type": "transcription", "text": text})
+                break
+
+            # 处理音频
+            if pcm_data and len(pcm_data) > 0:
+                texts = session.feed_audio(pcm_data)
+
+                # 稳定文本去重后推送
+                for text in texts:
+                    if text not in session.all_text[-3:]:
+                        session.all_text.append(text)
+                        await websocket.send_json({
+                            "type": "transcription",
+                            "text": text,
+                        })
+
+                # 空闲时试探 LLM 回复
+                if llm_ws:
+                    await _check_llm_reply(llm_ws, websocket)
 
     except WebSocketDisconnect:
         logger.info("🖥️ 浏览器已断开")
@@ -173,8 +227,8 @@ async def websocket_audio(websocket: WebSocket):
         logger.error(f"WebSocket 错误: {e}", exc_info=True)
     finally:
         # ── 停止后：全文发给 LLM 做摘要 ──
-        if transcript_history and llm_ws:
-            full_text = "".join(transcript_history)
+        if session.all_text and llm_ws:
+            full_text = "，".join(session.all_text)
             logger.info(f"📤 发送全文给 LLM ({len(full_text)} 字符)")
             try:
                 await llm_ws.send(json.dumps({"text": full_text, "is_final": True}))
@@ -194,31 +248,24 @@ async def websocket_audio(websocket: WebSocket):
                 logger.error(f"LLM 摘要失败: {e}")
 
         await websocket.send_json({"type": "summary_done"})
-
         if llm_ws:
             await llm_ws.close()
-        if transcript_history:
-            logger.info(f"本段共转写 {len(transcript_history)} 段")
 
 
-async def _process_audio(pcm_bytes: bytes, buf: AudioBuffer, asr_healthy: bool,
-                         ws: WebSocket, history: list):
-    """处理一段 PCM16 音频：累积 → 到达阈值 → 调 ASR → 推结果。"""
-    if not asr_healthy or not pcm_bytes:
-        return
-
-    chunks = buf.feed_pcm16(pcm_bytes)
-    for audio_chunk in chunks:
-        loop = asyncio.get_running_loop()
-        result = await loop.run_in_executor(
-            None, asr_client.transcribe, audio_chunk, SAMPLE_RATE
-        )
-        text = result.get("text", "").strip()
-        if not text:
-            continue
-
-        history.append(text)
-        await ws.send_json({"type": "transcription", "text": text})
+async def _check_llm_reply(llm_ws, browser_ws):
+    """非阻塞检查 LLM 是否有推送（空闲时调用）。"""
+    try:
+        resp = await asyncio.wait_for(llm_ws.recv(), timeout=0.01)
+        data = json.loads(resp)
+        if data.get("type") == "llm_summary":
+            await browser_ws.send_json({
+                "type": "summary",
+                "content": data.get("content", ""),
+            })
+    except asyncio.TimeoutError:
+        pass
+    except Exception:
+        pass
 
 
 # ── 页面路由 ──
@@ -235,8 +282,9 @@ app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 def main():
     logger.info("🌐 Web 服务器: http://localhost:8001")
-    logger.info("   打开浏览器即可使用")
-    uvicorn.run(app, host="0.0.0.0", port=8001, log_level="info")
+    logger.info("   浏览器访问即可使用（流式转写）")
+    uvicorn.run(app, host="0.0.0.0", port=8001, log_level="info",
+                timeout_keep_alive=120)
 
 
 if __name__ == "__main__":
