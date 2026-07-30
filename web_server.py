@@ -1,6 +1,6 @@
 """
-Web 服务器 — 浏览器实时语音转写 + LLM 摘要
-===========================================
+Web 服务器 — 浏览器实时语音转写
+===============================
 直接加载 paraformer-zh-streaming 模型实现真正流式转写，
 浏览器音频逐块送入模型，实时输出中间结果。
 """
@@ -14,17 +14,12 @@ from pathlib import Path
 
 import numpy as np
 import uvicorn
-import websockets
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 
 from config import (
-    ASR_CHUNK_SECONDS,
     ASR_DEVICE,
-    ASR_SERVER_HOST,
-    ASR_SERVER_PORT,
-    LLM_SERVER_URL,
     SAMPLE_RATE,
 )
 
@@ -196,7 +191,7 @@ class SentenceBuffer:
 
 # ── FastAPI 应用 ──
 
-app = FastAPI(title="实时语音转写 + LLM 摘要（流式）")
+app = FastAPI(title="实时语音转写（流式）")
 
 
 @app.on_event("startup")
@@ -215,18 +210,7 @@ async def websocket_audio(websocket: WebSocket):
 
     session = StreamSession()
     sentence_buf = SentenceBuffer()
-    llm_ws = None
-    last_llm_time = 0
-    _pending_corrections: list[asyncio.Task] = []  # 追踪异步标点任务
-
-    # 连接 LLM 服务
-    try:
-        llm_ws = await asyncio.wait_for(
-            websockets.connect(LLM_SERVER_URL, ping_interval=None), timeout=5
-        )
-        logger.info("✅ 已连接 LLM 摘要服务")
-    except Exception:
-        logger.warning("⚠️ LLM 摘要服务未连接，仅显示转写")
+    _pending_corrections: list[asyncio.Task] = []
 
     await websocket.send_json({"type": "status", "content": "已连接，流式转写已就绪"})
 
@@ -269,7 +253,7 @@ async def websocket_audio(websocket: WebSocket):
             # 处理停止
             if is_stop:
                 logger.info("⏹️ 停止录音")
-                # 等待所有异步标点任务完成
+                # 取消未完成的异步标点任务
                 for t in _pending_corrections:
                     t.cancel()
                 _pending_corrections.clear()
@@ -278,7 +262,6 @@ async def websocket_audio(websocket: WebSocket):
                 final_results = session.feed_audio(b"", is_final=True)
                 items = sentence_buf.feed(final_results, is_final=True)
                 for item in items:
-                    # 最后一段：同步加标点再推送（避免异步来不及）
                     corrected = add_punctuation(item["raw"])
                     await websocket.send_json({
                         "type": "transcription",
@@ -293,13 +276,12 @@ async def websocket_audio(websocket: WebSocket):
 
                 for item in items:
                     raw_text = item["raw"]
-                    # 1. 立即推送原文
+                    # 立即推送原文
                     await websocket.send_json({
                         "type": "transcription",
                         "text": raw_text,
                     })
-
-                    # 2. 异步加标点，完成后推送修正
+                    # 异步加标点，完成后推送修正
                     if not item["is_final"]:
                         task = asyncio.create_task(
                             _correct_and_push(websocket, raw_text)
@@ -310,78 +292,10 @@ async def websocket_audio(websocket: WebSocket):
                             t for t in _pending_corrections if not t.done()
                         ]
 
-                # 空闲时试探 LLM 回复
-                if llm_ws:
-                    await _check_llm_reply(llm_ws, websocket)
-
-                # 空闲时试探 LLM 回复
-                if llm_ws:
-                    await _check_llm_reply(llm_ws, websocket)
-
     except WebSocketDisconnect:
         logger.info("🖥️ 浏览器已断开")
     except Exception as e:
         logger.error(f"WebSocket 错误: {e}", exc_info=True)
-    finally:
-        # ── 停止后：全文发给 LLM 做摘要 ──
-        all_sentences = sentence_buf._sentences
-        if all_sentences and llm_ws:
-            full_text = "".join(all_sentences)
-            logger.info(f"📤 发送全文给 LLM ({len(full_text)} 字符)")
-            try:
-                await llm_ws.send(json.dumps({"text": full_text, "is_final": True}))
-                while True:
-                    try:
-                        resp = await asyncio.wait_for(llm_ws.recv(), timeout=30)
-                        data = json.loads(resp)
-                        if data.get("type") == "llm_summary":
-                            await websocket.send_json({
-                                "type": "summary",
-                                "content": data.get("content", ""),
-                            })
-                            break
-                    except asyncio.TimeoutError:
-                        break
-            except Exception as e:
-                logger.error(f"LLM 摘要失败: {e}")
-
-        await websocket.send_json({"type": "summary_done"})
-        if llm_ws:
-            await llm_ws.close()
-
-
-async def _correct_and_push(ws: WebSocket, raw_text: str):
-    """异步加标点，完成后推送修正到前端。"""
-    try:
-        # 在线程中运行 ct-punc（避免阻塞事件循环）
-        loop = asyncio.get_running_loop()
-        corrected = await loop.run_in_executor(None, add_punctuation, raw_text)
-        if corrected and corrected != raw_text:
-            try:
-                await ws.send_json({
-                    "type": "transcription_corrected",
-                    "raw": raw_text,
-                    "text": corrected,
-                })
-            except Exception:
-                pass  # WebSocket 可能已关闭
-    except asyncio.CancelledError:
-        pass  # 正常取消
-    except Exception as e:
-        logger.debug(f"标点修正失败: {e}")
-
-
-async def _check_llm_reply(llm_ws, browser_ws):
-    """非阻塞检查 LLM 是否有推送（空闲时调用）。"""
-    try:
-        resp = await asyncio.wait_for(llm_ws.recv(), timeout=0.01)
-        data = json.loads(resp)
-        if data.get("type") == "llm_summary":
-            await browser_ws.send_json({
-                "type": "summary",
-                "content": data.get("content", ""),
-            })
-    except asyncio.TimeoutError:
         pass
     except Exception:
         pass
