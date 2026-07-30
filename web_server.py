@@ -38,6 +38,7 @@ STATIC_DIR = Path(__file__).parent / "static"
 
 # ── 全局：直接加载流式 ASR 模型（不依赖 funasr-server REST API） ──
 _asr_model = None
+_punc_model = None
 
 def get_asr_model():
     global _asr_model
@@ -52,6 +53,35 @@ def get_asr_model():
         )
         logger.info(f"✅ ASR 模型加载完成 ({time.time()-t0:.1f}s)")
     return _asr_model
+
+
+def get_punc_model():
+    """加载 ct-punc 标点恢复模型（轻量，～290M）。"""
+    global _punc_model
+    if _punc_model is None:
+        from funasr import AutoModel
+        logger.info("⏳ 加载 ct-punc 标点恢复模型...")
+        t0 = time.time()
+        _punc_model = AutoModel(
+            model="ct-punc",
+            device=ASR_DEVICE,
+            disable_update=True,
+        )
+        logger.info(f"✅ 标点模型加载完成 ({time.time()-t0:.1f}s)")
+    return _punc_model
+
+
+def add_punctuation(text: str) -> str:
+    """对文本添加标点符号。"""
+    if not text.strip():
+        return text
+    punc = get_punc_model()
+    try:
+        result = punc.generate(input=text)
+        return result[0].get("text", text)
+    except Exception as e:
+        logger.warning(f"标点恢复失败: {e}")
+        return text
 
 
 # ── 流式会话：管理每个 WebSocket 连接的音频缓存 + 模型状态 ──
@@ -135,7 +165,8 @@ async def startup():
     # 在后台线程加载模型，不阻塞服务启动
     loop = asyncio.get_event_loop()
     await loop.run_in_executor(None, get_asr_model)
-    logger.info("✅ ASR 模型就绪")
+    await loop.run_in_executor(None, get_punc_model)
+    logger.info("✅ ASR + 标点模型均就绪")
 
 
 @app.websocket("/ws/audio")
@@ -200,21 +231,23 @@ async def websocket_audio(websocket: WebSocket):
                 # 刷新最后一段音频
                 final_results = session.feed_audio(b"", is_final=True)
                 for text in final_results:
-                    session.all_text.append(text)
-                    await websocket.send_json({"type": "transcription", "text": text})
+                    text_with_punc = add_punctuation(text)
+                    session.all_text.append(text_with_punc)
+                    await websocket.send_json({"type": "transcription", "text": text_with_punc})
                 break
 
             # 处理音频
             if pcm_data and len(pcm_data) > 0:
                 texts = session.feed_audio(pcm_data)
 
-                # 稳定文本去重后推送
+                # 稳定文本去重 + 加标点后推送
                 for text in texts:
                     if text not in session.all_text[-3:]:
-                        session.all_text.append(text)
+                        text_with_punc = add_punctuation(text)
+                        session.all_text.append(text_with_punc)
                         await websocket.send_json({
                             "type": "transcription",
-                            "text": text,
+                            "text": text_with_punc,
                         })
 
                 # 空闲时试探 LLM 回复
