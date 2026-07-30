@@ -31,23 +31,52 @@ STATIC_DIR = Path(__file__).parent / "static"
 
 # ── 全局 ASR 模型 ──
 _asr_model = None
+_punc_model = None
 
 def get_asr_model():
     global _asr_model
     if _asr_model is None:
         from funasr import AutoModel
-        logger.info("⏳ 加载 Paraformer-zh + N-gram LM + VAD + Punc...")
+        logger.info("⏳ 加载 Paraformer-zh + N-gram LM + VAD...")
         t0 = time.time()
         _asr_model = AutoModel(
             model="paraformer-zh",
             vad_model="fsmn-vad",
-            punc_model="ct-punc",
             rescore_model="damo/speech_ngram_lm_zh-cn-ai-wesp-fst",
             device=ASR_DEVICE,
             disable_update=True,
         )
-        logger.info(f"✅ 全部模型加载完成 ({time.time()-t0:.1f}s)")
+        logger.info(f"✅ ASR 模型加载完成 ({time.time()-t0:.1f}s)")
     return _asr_model
+
+
+def get_punc_model():
+    """ct-punc 标点恢复模型，只在停止时对全文做一次修正。"""
+    global _punc_model
+    if _punc_model is None:
+        from funasr import AutoModel
+        logger.info("⏳ 加载 ct-punc 标点模型...")
+        t0 = time.time()
+        _punc_model = AutoModel(
+            model="ct-punc",
+            device=ASR_DEVICE,
+            disable_update=True,
+        )
+        logger.info(f"✅ 标点模型加载完成 ({time.time()-t0:.1f}s)")
+    return _punc_model
+
+
+def punctuate(text: str) -> str:
+    """对全文添加标点。"""
+    if not text.strip():
+        return text
+    punc = get_punc_model()
+    try:
+        r = punc.generate(input=text)
+        return r[0].get("text", text)
+    except Exception as e:
+        logger.warning(f"标点恢复失败: {e}")
+        return text
 
 
 class AudioBuffer:
@@ -83,7 +112,8 @@ app = FastAPI(title="实时语音转写 + LLM 摘要")
 async def startup():
     loop = asyncio.get_event_loop()
     await loop.run_in_executor(None, get_asr_model)
-    logger.info("✅ ASR 模型就绪")
+    await loop.run_in_executor(None, get_punc_model)
+    logger.info("✅ 所有模型就绪")
 
 
 @app.websocket("/ws/audio")
@@ -94,7 +124,7 @@ async def websocket_audio(websocket: WebSocket):
     model = get_asr_model()
     buf = AudioBuffer()
     llm_ws = None
-    transcript_history = []
+    _full_raw = ""
 
     try:
         llm_ws = await asyncio.wait_for(
@@ -142,6 +172,7 @@ async def websocket_audio(websocket: WebSocket):
 
             if is_stop:
                 logger.info("⏹️ 停止录音")
+                # 处理剩余音频
                 remaining = buf.flush()
                 blocks = [remaining] if remaining is not None else []
                 for block in blocks:
@@ -151,8 +182,21 @@ async def websocket_audio(websocket: WebSocket):
                     )
                     text = result[0].get("text", "").strip()
                     if text:
-                        transcript_history.append(text)
-                        await websocket.send_json({"type": "transcription", "text": text})
+                        _full_raw += text
+
+                # 对全文做一次标点修正（ct-punc 看到完整上下文，不会错误断句）
+                if _full_raw:
+                    punctuated = punctuate(_full_raw)
+                    if punctuated and punctuated != _full_raw:
+                        await websocket.send_json({
+                            "type": "transcription_full",
+                            "text": punctuated,
+                        })
+                    else:
+                        await websocket.send_json({
+                            "type": "transcription_full",
+                            "text": _full_raw,
+                        })
                 break
 
             if pcm_data and len(pcm_data) > 0:
@@ -164,19 +208,22 @@ async def websocket_audio(websocket: WebSocket):
                     )
                     text = result[0].get("text", "").strip()
                     if text:
-                        transcript_history.append(text)
-                        await websocket.send_json({"type": "transcription", "text": text})
+                        _full_raw += text
+                        # 实时推送原文（无标点），停止后用 transcription_full 替换
+                        await websocket.send_json({
+                            "type": "transcription",
+                            "text": text,
+                        })
 
     except WebSocketDisconnect:
         logger.info("🖥️ 浏览器已断开")
     except Exception as e:
         logger.error(f"WebSocket 错误: {e}", exc_info=True)
     finally:
-        if transcript_history and llm_ws:
-            full_text = "".join(transcript_history)
-            logger.info(f"📤 发送全文给 LLM ({len(full_text)} 字符)")
+        if _full_raw and llm_ws:
+            logger.info(f"📤 发送全文给 LLM ({len(_full_raw)} 字符)")
             try:
-                await llm_ws.send(json.dumps({"text": full_text, "is_final": True}))
+                await llm_ws.send(json.dumps({"text": _full_raw, "is_final": True}))
                 while True:
                     try:
                         resp = await asyncio.wait_for(llm_ws.recv(), timeout=30)
