@@ -561,28 +561,18 @@ function replaceAllText(correctedText) {
 
 function showSummary(content) {
   lastSummaryText = content || '';
-  // 追加到历史
   if (content) {
     const now = new Date();
     const t = `${String(now.getHours()).padStart(2,'0')}:${String(now.getMinutes()).padStart(2,'0')}`;
-    summaryHistory.push({ time: t, text: content });
+    // 覆盖历史，只保留最新一条
+    summaryHistory = [{ time: t, text: content }];
   }
 
-  // 在面板中展示全部累积摘要
+  // 只展示最新摘要，不累积多段
   summaryPlaceholder.style.display = 'none';
   summaryContent.style.display = 'block';
-
-  if (summaryHistory.length === 1) {
-    summaryContent.textContent = summaryHistory[0].text;
-    summaryStatus.textContent = '✅ 完成';
-  } else {
-    // 多段摘要，每段标注序号和时间
-    const parts = summaryHistory.map((s, i) =>
-      `━━━ 第 ${i+1} 段（${s.time}）━━━\n\n${s.text}`
-    ).join('\n\n');
-    summaryContent.textContent = parts;
-    summaryStatus.textContent = `✅ 共 ${summaryHistory.length} 段`;
-  }
+  summaryContent.textContent = content || '(摘要为空)';
+  summaryStatus.textContent = '✅ 完成';
 }
 
 function showError(msg) {
@@ -642,15 +632,8 @@ btnDownload.addEventListener('click', () => {
 
   const transcriptText = ta.value || '(无转写内容)';
 
-  // 全部摘要（与面板展示一致）
-  let summarySection = lastSummaryText || '(无摘要)';
-  if (summaryHistory.length > 1) {
-    summarySection = summaryHistory.map((s, i) =>
-      `### 第 ${i+1} 段（${s.time}）\n\n${s.text}`
-    ).join('\n\n---\n\n');
-  } else if (summaryHistory.length === 1) {
-    summarySection = summaryHistory[0].text;
-  }
+  // 摘要（只保留最新一条）
+  const summarySection = lastSummaryText || '(无摘要)';
 
   const md = `# 🎙️ 语音转写记录
 
