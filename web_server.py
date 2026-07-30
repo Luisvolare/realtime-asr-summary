@@ -155,68 +155,43 @@ class StreamSession:
 
 class SentenceBuffer:
     """
-    句子级缓冲：累积流式碎片 → 整段加标点 → 按句子输出。
-    
-    paraformer-zh-streaming 输出的文本不含标点，必须先累积一段，
-    用 ct-punc 加标点后再按 。！？切分成完整句子推送前端。
+    文本累积器：将流式碎片拼成可读片段，先输出原文，异步补标点。
     """
 
     def __init__(self):
-        self._fragment = ""             # 未处理的累积文本
-        self._sentences: list[str] = []  # 已输出的完整句子
-        self._min_chars = 15             # 最少累积多少字才尝试输出
+        self._fragment = ""              # 累积中的文本
+        self._sentences: list[str] = []   # 已输出的完整句子（原文）
+        self._min_chars = 12              # 最少累积多少字输出一次
 
-    def feed(self, raw_texts: list[str], is_final: bool = False) -> list[str]:
+    def feed(self, raw_texts: list[str], is_final: bool = False) -> list[dict]:
         """
-        送入一批流式文本碎片 → 累积 → 加标点 → 返回完整句子列表。
+        送入流式碎片 → 返回待输出的句子列表。
+        每个元素: {"raw": "原文", "is_final": bool}
         """
-        completed: list[str] = []
+        out: list[dict] = []
 
         for text in raw_texts:
             if not text:
                 continue
             self._fragment += text
 
-        # 文本够长或最后一段时，加标点后切句子输出
+        # 文本够长或最后一段时输出
         should_flush = is_final or len(self._fragment) >= self._min_chars
         if not should_flush:
-            return []
+            return out
 
-        # 整段加标点
-        punctuated = add_punctuation(self._fragment)
-        if not punctuated.strip():
-            return []
+        # 分离已累积的文本
+        raw = self._fragment
+        self._fragment = ""
 
-        # 按句尾标点切分
-        tail = punctuated
-        while True:
-            idx = -1
-            for p in "。！？.!?\n":
-                pos = tail.find(p)
-                if pos != -1 and (idx == -1 or pos < idx):
-                    idx = pos
+        # 去重
+        if raw in self._sentences[-2:]:
+            return out
 
-            if idx == -1:
-                break  # 没有更多完整句子
+        self._sentences.append(raw)
+        out.append({"raw": raw, "is_final": is_final})
 
-            sentence = tail[:idx + 1].strip()
-            tail = tail[idx + 1:]
-
-            if sentence and sentence not in self._sentences[-2:]:
-                completed.append(sentence)
-                self._sentences.append(sentence)
-
-        # 未完成尾部留在缓冲区，等下一批文本拼上来后再处理
-        self._fragment = tail.strip()
-
-        # 最后一段：强制吐出剩余文本
-        if is_final and self._fragment:
-            if self._fragment not in self._sentences[-2:]:
-                completed.append(self._fragment)
-                self._sentences.append(self._fragment)
-            self._fragment = ""
-
-        return completed
+        return out
 
 
 # ── FastAPI 应用 ──
@@ -242,6 +217,7 @@ async def websocket_audio(websocket: WebSocket):
     sentence_buf = SentenceBuffer()
     llm_ws = None
     last_llm_time = 0
+    _pending_corrections: list[asyncio.Task] = []  # 追踪异步标点任务
 
     # 连接 LLM 服务
     try:
@@ -293,21 +269,50 @@ async def websocket_audio(websocket: WebSocket):
             # 处理停止
             if is_stop:
                 logger.info("⏹️ 停止录音")
+                # 等待所有异步标点任务完成
+                for t in _pending_corrections:
+                    t.cancel()
+                _pending_corrections.clear()
+
+                # 刷新最后一段音频
                 final_results = session.feed_audio(b"", is_final=True)
-                sentences = sentence_buf.feed(final_results, is_final=True)
-                for sent in sentences:
-                    await websocket.send_json({"type": "transcription", "text": sent})
+                items = sentence_buf.feed(final_results, is_final=True)
+                for item in items:
+                    # 最后一段：同步加标点再推送（避免异步来不及）
+                    corrected = add_punctuation(item["raw"])
+                    await websocket.send_json({
+                        "type": "transcription",
+                        "text": corrected or item["raw"],
+                    })
                 break
 
             # 处理音频
             if pcm_data and len(pcm_data) > 0:
                 texts = session.feed_audio(pcm_data)
-                sentences = sentence_buf.feed(texts)
-                for sent in sentences:
+                items = sentence_buf.feed(texts)
+
+                for item in items:
+                    raw_text = item["raw"]
+                    # 1. 立即推送原文
                     await websocket.send_json({
                         "type": "transcription",
-                        "text": sent,
+                        "text": raw_text,
                     })
+
+                    # 2. 异步加标点，完成后推送修正
+                    if not item["is_final"]:
+                        task = asyncio.create_task(
+                            _correct_and_push(websocket, raw_text)
+                        )
+                        _pending_corrections.append(task)
+                        # 清理已完成的任务
+                        _pending_corrections[:] = [
+                            t for t in _pending_corrections if not t.done()
+                        ]
+
+                # 空闲时试探 LLM 回复
+                if llm_ws:
+                    await _check_llm_reply(llm_ws, websocket)
 
                 # 空闲时试探 LLM 回复
                 if llm_ws:
@@ -343,6 +348,27 @@ async def websocket_audio(websocket: WebSocket):
         await websocket.send_json({"type": "summary_done"})
         if llm_ws:
             await llm_ws.close()
+
+
+async def _correct_and_push(ws: WebSocket, raw_text: str):
+    """异步加标点，完成后推送修正到前端。"""
+    try:
+        # 在线程中运行 ct-punc（避免阻塞事件循环）
+        loop = asyncio.get_running_loop()
+        corrected = await loop.run_in_executor(None, add_punctuation, raw_text)
+        if corrected and corrected != raw_text:
+            try:
+                await ws.send_json({
+                    "type": "transcription_corrected",
+                    "raw": raw_text,
+                    "text": corrected,
+                })
+            except Exception:
+                pass  # WebSocket 可能已关闭
+    except asyncio.CancelledError:
+        pass  # 正常取消
+    except Exception as e:
+        logger.debug(f"标点修正失败: {e}")
 
 
 async def _check_llm_reply(llm_ws, browser_ws):

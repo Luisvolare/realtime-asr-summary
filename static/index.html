@@ -325,6 +325,7 @@ function connect() {
       switch (d.type) {
         case 'status': hint.textContent = d.content; break;
         case 'transcription': appendText(d.text); break;
+        case 'transcription_corrected': correctText(d.raw, d.text); break;
         case 'summary': showSummary(d.content); break;
         case 'summary_done': afterSummary(); break;
         case 'error': showError(d.content); break;
@@ -474,6 +475,18 @@ function appendText(text) {
   ta.classList.add('receiving');
   clearTimeout(ta._recvTimer);
   ta._recvTimer = setTimeout(() => ta.classList.remove('receiving'), 800);
+}
+
+function correctText(rawText, correctedText) {
+  // 找到最后一段原文，替换为加标点后的文本
+  const pos = ta.value.lastIndexOf(rawText);
+  if (pos !== -1) {
+    const before = ta.value.substring(0, pos);
+    const after = ta.value.substring(pos + rawText.length);
+    ta.value = before + correctedText + after;
+    ta.scrollTop = ta.scrollHeight;
+    tChars.textContent = `${ta.value.length} 字`;
+  }
 }
 
 function showSummary(content) {
